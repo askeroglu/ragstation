@@ -1,8 +1,10 @@
 import type { Request } from "express";
 import type { RequestContext } from "../http/requestContext.js";
 import type { CollectionRegistry, RagCollection } from "./types.js";
-import { assertChromaCollectionReadable } from "./chromaCollections.js";
+import { chromaVectorStoreAdapter } from "../vectorStores/chroma.js";
+import type { VectorStoreAdapter } from "../vectorStores/types.js";
 import { HttpError } from "../http/errors.js";
+import { assertCollectionReadable, RagQueryError } from "../rag.js";
 import { config, type ResolvedConfig } from "../config.js";
 import { emitOperationalLog, type OperationalLogSink } from "../observability/logger.js";
 
@@ -34,7 +36,8 @@ export async function resolveReadableCollection(
   options?: {
     timeoutMs?: number;
     abortSignal?: AbortSignal;
-    assertChromaCollectionReadable?: typeof assertChromaCollectionReadable;
+    /** The vector store the readability check runs on (tests inject a fake); defaults to the Chroma adapter. */
+    vectorStoreAdapter?: VectorStoreAdapter;
     logEvent?: OperationalLogSink;
     /** The job runner's queue position of a job (1 = next), for the COLLECTION_INDEXING details. */
     jobQueuePosition?: (jobId: string) => number | null;
@@ -77,16 +80,19 @@ export async function resolveReadableCollection(
   const activePhysicalCollection = collection.activePhysicalCollection as string;
 
   try {
-    const assertFn = options?.assertChromaCollectionReadable ?? assertChromaCollectionReadable;
-    await assertFn({
+    const adapter = options?.vectorStoreAdapter ?? chromaVectorStoreAdapter(runtimeConfig);
+    // The same mapping every other readability check gets (a timeout stays the 503 it always was, never a 500).
+    await assertCollectionReadable((checkInput) => adapter.assertReadable(checkInput), {
       name: activePhysicalCollection,
-      runtimeConfig,
       timeoutMs: options?.timeoutMs,
       abortSignal: options?.abortSignal,
     });
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    if (/not found|does not exist|404|could not be found/i.test(message)) {
+    // The check answered a collection the store has lost as COLLECTION_NOT_FOUND (the typed CollectionNotFoundError
+    // of the adapter, mapped in src/rag.ts). The registry's own "Collection not found" errors never come from here:
+    // they are raised before this `try`, by `requireVisibleRagCollection` and the reads above, and are answered as
+    // the registry's errors are. A check is a code test, never a message test: a message is not a contract.
+    if (error instanceof RagQueryError && error.code === "COLLECTION_NOT_FOUND") {
       emitOperationalLog(options?.logEvent, {
         tenantId: collection.tenantId,
         collectionId,

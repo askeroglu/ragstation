@@ -1,6 +1,7 @@
 import type { CollectionRegistry } from "../collections/types.js";
 import type { ResolvedConfig } from "../config.js";
-import { deletePhysicalChromaCollection, isChromaNotFoundError } from "../collections/chromaCollections.js";
+import { chromaVectorStoreAdapter } from "../vectorStores/chroma.js";
+import { isCollectionNotFoundError, type VectorStoreAdapter } from "../vectorStores/types.js";
 import { emitOperationalLog, type OperationalLogSink } from "../observability/logger.js";
 import type { KeywordIndex } from "../keywordIndex/index.js";
 
@@ -19,12 +20,20 @@ export async function cleanupRetiredPhysicalCollections(input: {
   deletePhysicalCollection?: DeletePhysicalCollectionFn;
   /** Its table of a retired collection is dropped with the Chroma collection (hybrid search). */
   keywordIndex?: KeywordIndex;
+  /**
+   * The vector store adapter the server or job runner was given (one per process); the config-built one is only a
+   * fallback for a caller that has none.
+   */
+  vectorStoreAdapter?: VectorStoreAdapter;
 }): Promise<number> {
   const { registry, runtimeConfig } = input;
   const nowIso = (input.now ?? new Date()).toISOString();
   const limit = input.limit ?? 10;
   const log = input.log ?? console.log;
-  const deletePhysicalCollection = input.deletePhysicalCollection ?? deletePhysicalChromaCollection;
+  // Named `target` so nothing here shadows the `runtimeConfig` the rest of the function reads.
+  const deletePhysicalCollection = input.deletePhysicalCollection ?? ((target) => (
+    (input.vectorStoreAdapter ?? chromaVectorStoreAdapter(target.runtimeConfig)).deleteCollection({ name: target.name })
+  ));
 
   // Never throws: a keyword index problem must not block the Chroma cleanup bookkeeping.
   const dropKeywordTable = (name: string) => {
@@ -156,5 +165,5 @@ export function nextCleanupAttempt(now: Date, retiredAt: string | undefined): st
 }
 
 function isPhysicalCollectionMissingError(error: unknown): boolean {
-  return isChromaNotFoundError(error);
+  return isCollectionNotFoundError(error);
 }

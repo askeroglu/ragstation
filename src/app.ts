@@ -10,7 +10,9 @@ import { createRateLimitMiddleware, createInMemoryRequestRateLimiter, rateLimitS
 import { createAdminAuthService, NO_ADMIN_USERS, type AdminAuthService } from "./http/adminAuth.js";
 import { isAdminUserStore } from "./admin/users.js";
 import { createAdminRouter } from "./http/adminRouter.js";
-import type { deleteSourceChunks } from "./collections/chromaCollections.js";
+import type { deleteSourceChunks } from "./http/adminRouter.js";
+import { chromaVectorStoreAdapter } from "./vectorStores/chroma.js";
+import type { VectorStoreAdapter } from "./vectorStores/types.js";
 import { createRagRouter } from "./http/ragRouter.js";
 import { appVersion } from "./version.js";
 import { fileURLToPath } from "node:url";
@@ -65,6 +67,11 @@ export type AppDependencies = {
   keywordIndex?: KeywordIndex;
   /** Retrieval models an admin adds (/v1/admin/retrieval-models); without it those routes answer 503. */
   localModels?: LocalModelService;
+  /**
+   * The vector store adapter (the operations beyond LangChain's `VectorStore`: collection lifecycle, chunk reads,
+   * the search store). Built from `runtimeConfig.chromaUrl` (the Chroma one) when not given; one per app.
+   */
+  vectorStoreAdapter?: VectorStoreAdapter;
   ragHandlers?: {
     /** Test doubles may leave out `timings`; the real retrieveSources always returns them. */
     retrieveSources?: (
@@ -87,7 +94,7 @@ export type AppDependencies = {
     /** Free GET /models check of one chat service (POST /v1/admin/chat-services/test, GET /v1/admin/models). */
     checkChatConnection?: typeof listChatConnectionModels;
   };
-  /** Removes a deleted document's chunks from the active index (Chroma). */
+  /** Removes a deleted document's chunks from the active index (the vector store). */
   documentIndex?: {
     deleteSourceChunks?: typeof deleteSourceChunks;
   };
@@ -146,12 +153,15 @@ export function createApp(deps: AppDependencies = {}): Express {
   const rateLimiter = deps.rateLimiter ?? createInMemoryRequestRateLimiter(rateLimitSettingsOf(runtimeConfig));
   // Admin sign-in is always on: users from the registry (none without one, so every admin route answers 401).
   const adminAuth = deps.adminAuth ?? createAdminAuthService({ users: isAdminUserStore(deps.registry) ? deps.registry : NO_ADMIN_USERS });
+  // The one adapter of this app: the health checks use it too, so an injected one is the store they talk to.
+  const vectorStoreAdapter = deps.vectorStoreAdapter ?? chromaVectorStoreAdapter(runtimeConfig);
   app.locals.dependencies = {
     ...deps,
     runtimeConfig,
     logEvent,
     rateLimiter,
     adminAuth,
+    vectorStoreAdapter,
   } satisfies AppDependencies;
   configureApp(app);
   return app;
@@ -283,6 +293,8 @@ function configureApp(app: Express): void {
   const logEvent = deps.logEvent ?? createConsoleLogSink();
   // createApp always sets it.
   const adminAuth = deps.adminAuth!;
+  // The app's one vector store adapter (createApp fills it in); the config-built one is only a fallback.
+  const vectorStoreAdapter = deps.vectorStoreAdapter ?? chromaVectorStoreAdapter(runtimeConfig);
   const adminShellPath = path.join(ADMIN_DIR, "index.html");
   // Which proxies' X-Forwarded-For names the client (RAG_TRUST_PROXY; off by default): audit log and login lockout.
   app.set("trust proxy", runtimeConfig.trustProxy ?? false);
@@ -389,7 +401,7 @@ async function getReadinessPayload(registry: CollectionRegistry | undefined, con
   const healthChecks = deps.healthChecks;
   const observedAt = new Date().toISOString();
   const [chroma, registryHealth] = await Promise.all([
-    (healthChecks?.checkChromaHealth ?? checkChromaHealth)(runtimeConfig),
+    (healthChecks?.checkChromaHealth ?? checkChromaHealth)(runtimeConfig, { vectorStoreAdapter }),
     checkRegistryHealth(registry),
   ]);
   const chromaReachable = chroma.ok;

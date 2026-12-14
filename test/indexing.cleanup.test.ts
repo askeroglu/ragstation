@@ -10,6 +10,7 @@ import { createSqliteCollectionRegistry } from "../src/collections/sqliteRegistr
 import { createPhysicalCollectionName } from "../src/collections/ids.js";
 import { cleanupRetiredPhysicalCollections, sweepOrphanKeywordTables } from "../src/indexing/cleanup.js";
 import { SqliteKeywordIndex } from "../src/keywordIndex/index.js";
+import { CollectionNotFoundError, VectorStoreUnreachableError } from "../src/vectorStores/types.js";
 import { config, type ResolvedConfig } from "../src/config.js";
 import type {
   CollectionRegistry,
@@ -20,6 +21,7 @@ import type {
 import { startServer, runStartupMaintenance } from "../src/server.js";
 import type { IndexJobRunner } from "../src/indexing/jobRunner.js";
 import type { OperationalLogEvent } from "../src/observability/logger.js";
+import { fakeVectorStoreAdapter } from "./helpers/fakeVectorStore.js";
 
 let tempDir: string;
 let dbPath: string;
@@ -196,6 +198,32 @@ describe("retention cleanup", () => {
     assert.equal(typeof event.latencyMs, "number");
   });
 
+  it("drops a retired collection on the vector store adapter it was given", async () => {
+    const name = await seedPhysicalRecord({
+      version: "20260604t110500_000z",
+      status: "delete_pending",
+      deleteAfter: "2026-06-04T11:00:00.000Z",
+    });
+    const deletedNames: string[] = [];
+
+    const count = await cleanupRetiredPhysicalCollections({
+      registry,
+      runtimeConfig: createRuntimeConfig(),
+      now: new Date("2026-06-04T12:00:00.000Z"),
+      vectorStoreAdapter: {
+        ...fakeVectorStoreAdapter(),
+        deleteCollection: async ({ name: recordName }) => {
+          deletedNames.push(recordName);
+        },
+      },
+    });
+
+    const record = await registry.getPhysicalCollection(name);
+    assert.equal(count, 1);
+    assert.deepEqual(deletedNames, [name]);
+    assert.equal(record?.status, "deleted");
+  });
+
   it("marks cleanup failures as cleanup_failed and stores the error", async () => {
     const name = await seedPhysicalRecord({
       version: "20260604t111000_000z",
@@ -264,8 +292,9 @@ describe("retention cleanup", () => {
       registry,
       runtimeConfig: createRuntimeConfig(),
       now: new Date("2026-06-04T12:00:00.000Z"),
-      deletePhysicalCollection: async () => {
-        throw new Error("collection not found");
+      deletePhysicalCollection: async ({ name: deleted }) => {
+        // The typed error the adapter raises for a collection the store has already lost.
+        throw new CollectionNotFoundError(deleted);
       },
     });
 
@@ -354,8 +383,9 @@ describe("keyword index lifecycle (hybrid search)", () => {
     try {
       keywordIndex.addChunks(missing, [chunk]);
       keywordIndex.addChunks(failing, [chunk]);
-      const notFound = new Error("The requested resource could not be found");
-      notFound.name = "ChromaNotFoundError";
+      // What the vector store adapter raises when Chroma says the collection is gone. The cleanup checks the type,
+      // so a raw Chroma error — which no adapter lets through any more — would be a failure and a retry.
+      const notFound = new CollectionNotFoundError(missing);
       await cleanupRetiredPhysicalCollections({
         registry,
         runtimeConfig: createRuntimeConfig(),
@@ -363,7 +393,8 @@ describe("keyword index lifecycle (hybrid search)", () => {
         keywordIndex,
         log: () => {},
         deletePhysicalCollection: async ({ name }) => {
-          throw name === missing ? notFound : new Error("connect ECONNREFUSED");
+          // And what it raises when Chroma is not there at all: the typed unreachable error, not a raw one.
+          throw name === missing ? notFound : new VectorStoreUnreachableError("Failed to connect to chromadb.");
         },
       });
       assert.equal(keywordIndex.hasTable(missing), false);
