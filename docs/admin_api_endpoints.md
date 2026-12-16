@@ -695,7 +695,7 @@ Notes:
 - The response can include `building`, `active`, `retired`, `failed_build`, `delete_pending`, `cleanup_failed`, and `deleted` records.
 - `retired` is a previously active physical collection that has been superseded by a newer active version and is awaiting the retention window before it moves to `delete_pending`.
 - `delete_pending` and `cleanup_failed` indicate retention/cleanup work that is still pending or needs retry.
-- `failed_build` indicates a target physical collection that never became active.
+- `failed_build` indicates a target physical collection that never became active. Its `cleanupError` is the job's error. Until the cleanup has made its one pass over what the build may have left in the vector store, it has a `deleteAfter` (the next attempt); afterwards it has none ([operations.md](./operations.md#index-lifecycle-and-cleanup)).
 - Response includes `Cache-Control: no-store`.
 
 ### `GET /v1/admin/audit-log`

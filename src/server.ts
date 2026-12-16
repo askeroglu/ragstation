@@ -94,7 +94,7 @@ export async function runStartupMaintenance(input: {
       vectorStoreAdapter: input.vectorStoreAdapter,
     });
     if (count > 0) {
-      log.log(`Cleaned up ${count} retired physical collections on startup.`);
+      log.log(`Cleaned up ${count} retired or failed physical collections on startup.`);
     }
   } catch (error) {
     log.error("Failed to run startup cleanup:", error);
@@ -109,10 +109,10 @@ export async function runStartupMaintenance(input: {
 
 /**
  * One periodic maintenance cycle: the single cleanup schedule of a running server. Each run fails index jobs without a
- * heartbeat, queues orphaned queued jobs, deletes retired physical collections whose retention has passed, and (at most
- * once a day, and only when the logRetentionDays setting is set) deletes old operational log entries. The first
- * log pruning is due a day after the cycle was created, because startup maintenance already pruned. A run that is
- * still going when the next one is due is skipped. Never throws.
+ * heartbeat, queues orphaned queued jobs, deletes retired physical collections whose retention has passed and what a
+ * failed build left of its index, and (at most once a day, and only when the logRetentionDays setting is set) deletes
+ * old operational log entries. The first log pruning is due a day after the cycle was created, because startup
+ * maintenance already pruned. A run that is still going when the next one is due is skipped. Never throws.
  */
 export function createMaintenanceCycle(input: {
   registry: CollectionRegistry;
@@ -295,7 +295,8 @@ export async function startServer(input: {
 
   // The one cleanup schedule: jobs interrupted while this server runs (for example a CLI indexing process that
   // crashed) are failed within minutes, queued jobs nobody holds are queued here, retired physical collections are
-  // deleted once their retention has passed, and old operational log entries are pruned daily.
+  // deleted once their retention has passed (what a failed build left: at the next tick), and old operational log
+  // entries are pruned daily.
   const staleJobCheckIntervalMs = input.staleJobCheckIntervalMs ?? 60_000;
   const maintenanceCycle = createMaintenanceCycle({ registry, jobRunner, runtimeConfig, log, logEvent, keywordIndex, vectorStoreAdapter });
   // Collections that read a server folder: checked on the same tick, at most every folderScanIntervalMinutes.

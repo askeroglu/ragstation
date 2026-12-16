@@ -7,6 +7,7 @@ Before 1.0, a release may change the API or settings in ways that need action; i
 ## Unreleased
 
 - **The prompt's source labels no longer end with the reader type.** Each passage sent to the chat model in `/query` was labelled `Source 1 | file=... | location=... | type=markdown`. A small chat model answered "Which file formats can I index?", the question the sample documents suggest, with that label ("type=markdown"). The file name already says as much, so the label is now `Source 1 | file=... | location=...`. Only the prompt changes: `sources[].sourceType` stays in the API responses, and no collection needs a re-index.
+- **Fixed: a failed index job no longer leaves a half-built index in the vector database.** A job that fails, is cancelled or is interrupted removes the index it was building, but it could not when the vector store did not answer at that moment (often the reason the job failed) or the server stopped; the half-built index then stayed in Chroma until the collection was deleted. The cleanup cycle now makes one pass over every such build (`failed_build`), retries a pass that fails with the same back-off as a retired index, and keeps the record `failed_build` with the job's error. An index left by a job that failed before this update is not picked up; it stays until its collection is deleted. Details: [docs/operations.md](docs/operations.md#index-lifecycle-and-cleanup).
 
 ## 0.11.1 (2026-12-15)
 

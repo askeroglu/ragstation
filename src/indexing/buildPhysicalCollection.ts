@@ -814,6 +814,9 @@ export async function buildPhysicalCollection(input: {
     const message = error instanceof Error ? error.message : String(error);
     log(`Build failed: ${message}. Attempting to clean up target physical collection...`);
     try {
+      // Best effort (the store may be the reason the build failed): the cleanup cycle makes one more pass over the
+      // record of a failed build. The creation is awaited inside the try, so a creation still in flight (a cancel
+      // during it) has settled before this drop: the drop never runs first and leaves the index behind.
       await deleteCollection({
         name: targetPhysicalCollection,
       });

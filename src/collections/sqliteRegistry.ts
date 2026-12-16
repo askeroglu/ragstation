@@ -1311,6 +1311,7 @@ class SqliteCollectionRegistry implements CollectionRegistry, AdminUserStore, Se
         SUM(CASE WHEN status = 'delete_pending' THEN 1 ELSE 0 END) AS delete_pending,
         SUM(CASE WHEN status = 'cleanup_failed' THEN 1 ELSE 0 END) AS cleanup_failed,
         SUM(CASE WHEN status = 'deleted' THEN 1 ELSE 0 END) AS deleted,
+        -- The backlog is retired indexes only: the one pass over a failed build is not counted.
         SUM(
           CASE
             WHEN status IN ('delete_pending', 'cleanup_failed')
@@ -2076,20 +2077,7 @@ class SqliteCollectionRegistry implements CollectionRegistry, AdminUserStore, Se
         createdAt: now,
       });
 
-      this.db.prepare(`
-        UPDATE physical_collections
-        SET status = 'failed_build', cleanup_error = 'Cancelled by user'
-        WHERE name = @name
-          AND tenant_id = @tenantId
-          AND collection_id = @collectionId
-          AND version = @version
-          AND status = 'building'
-      `).run({
-        name: existing.target_physical_collection,
-        tenantId: existing.tenant_id,
-        collectionId: existing.collection_id,
-        version: existing.target_version,
-      });
+      this.markTargetBuildFailed(existing, "Cancelled by user", now);
 
       const collection = this.getCollectionRow(existing.tenant_id, existing.collection_id);
       if (collection && collection.status !== "archived") {
@@ -2422,21 +2410,7 @@ class SqliteCollectionRegistry implements CollectionRegistry, AdminUserStore, Se
         createdAt: now,
       });
 
-      this.db.prepare(`
-        UPDATE physical_collections
-        SET status = 'failed_build', cleanup_error = @error
-        WHERE name = @name
-          AND tenant_id = @tenantId
-          AND collection_id = @collectionId
-          AND version = @version
-          AND status = 'building'
-      `).run({
-        name: existing.target_physical_collection,
-        tenantId: existing.tenant_id,
-        collectionId: existing.collection_id,
-        version: existing.target_version,
-        error,
-      });
+      this.markTargetBuildFailed(existing, error, now);
 
       const collection = this.getCollectionRow(existing.tenant_id, existing.collection_id);
       if (collection && collection.status !== "archived") {
@@ -2537,21 +2511,7 @@ class SqliteCollectionRegistry implements CollectionRegistry, AdminUserStore, Se
           createdAt: now,
         });
 
-        this.db.prepare(`
-          UPDATE physical_collections
-          SET status = 'failed_build', cleanup_error = @error
-          WHERE name = @name
-            AND tenant_id = @tenantId
-            AND collection_id = @collectionId
-            AND version = @version
-            AND status = 'building'
-        `).run({
-          name: job.target_physical_collection,
-          tenantId: job.tenant_id,
-          collectionId: job.collection_id,
-          version: job.target_version,
-          error: STALE_JOB_ERROR,
-        });
+        this.markTargetBuildFailed(job, STALE_JOB_ERROR, now);
 
         const collection = this.getCollectionRow(job.tenant_id, job.collection_id);
         if (collection && collection.status !== "archived") {
@@ -2572,6 +2532,31 @@ class SqliteCollectionRegistry implements CollectionRegistry, AdminUserStore, Se
     });
 
     return transaction();
+  }
+
+  /**
+   * The index a job was building never became active (the job failed, was cancelled or went silent): its record
+   * becomes `failed_build` with the reason, and is due for one cleanup pass from now on. The build removes its
+   * half-built index itself, but only best effort: not when its vector store cannot be reached at that moment or the
+   * process died. Deleting a missing index is not an error, so the pass is harmless when nothing was left.
+   */
+  private markTargetBuildFailed(job: IndexJobRow, error: string, now: string): void {
+    this.db.prepare(`
+      UPDATE physical_collections
+      SET status = 'failed_build', cleanup_error = @error, delete_after = @now
+      WHERE name = @name
+        AND tenant_id = @tenantId
+        AND collection_id = @collectionId
+        AND version = @version
+        AND status = 'building'
+    `).run({
+      name: job.target_physical_collection,
+      tenantId: job.tenant_id,
+      collectionId: job.collection_id,
+      version: job.target_version,
+      error,
+      now,
+    });
   }
 
   async getPhysicalCollection(name: string): Promise<PhysicalCollectionRecord | null> {
@@ -2607,6 +2592,16 @@ class SqliteCollectionRegistry implements CollectionRegistry, AdminUserStore, Se
   }
 
   async markPhysicalCollectionDeleted(name: string): Promise<void> {
+    // A failed build had its one pass: it stays `failed_build` with the job's error and is never due again.
+    const failedBuild = this.db.prepare(`
+      UPDATE physical_collections
+      SET delete_after = NULL
+      WHERE name = @name AND status = 'failed_build' AND delete_after IS NOT NULL
+    `).run({ name });
+    if (failedBuild.changes === 1) {
+      return;
+    }
+
     const result = this.db.prepare(`
       UPDATE physical_collections
       SET status = 'deleted', deleted_at = @now, cleanup_error = NULL
@@ -2619,10 +2614,14 @@ class SqliteCollectionRegistry implements CollectionRegistry, AdminUserStore, Se
   }
 
   async markPhysicalCollectionCleanupFailed(name: string, error: string, retryAfter?: string): Promise<void> {
+    // A failed build keeps its status and the job's error (not the cleanup's); only the next attempt moves.
     const result = this.db.prepare(`
       UPDATE physical_collections
-      SET status = 'cleanup_failed', cleanup_error = @error, delete_after = COALESCE(@retryAfter, delete_after)
-      WHERE name = @name AND status IN ('delete_pending', 'cleanup_failed')
+      SET status = CASE WHEN status = 'failed_build' THEN status ELSE 'cleanup_failed' END,
+          cleanup_error = CASE WHEN status = 'failed_build' THEN cleanup_error ELSE @error END,
+          delete_after = COALESCE(@retryAfter, delete_after)
+      WHERE name = @name
+        AND (status IN ('delete_pending', 'cleanup_failed') OR (status = 'failed_build' AND delete_after IS NOT NULL))
     `).run({ name, error, retryAfter: retryAfter ?? null });
 
     if (result.changes !== 1) {
@@ -2633,7 +2632,7 @@ class SqliteCollectionRegistry implements CollectionRegistry, AdminUserStore, Se
   async listDuePhysicalCollectionsForCleanup(nowIso: string, limit: number) {
     const rows = this.db.prepare(`
       SELECT * FROM physical_collections
-      WHERE status IN ('delete_pending', 'cleanup_failed')
+      WHERE status IN ('delete_pending', 'cleanup_failed', 'failed_build')
         AND delete_after IS NOT NULL
         AND delete_after <= ?
       ORDER BY delete_after ASC, created_at ASC

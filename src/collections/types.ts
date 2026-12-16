@@ -685,9 +685,21 @@ export interface CollectionRegistry extends Partial<LocalModelStore> {
     version: string;
     storeConfiguration: Record<string, unknown>;
   }): Promise<PhysicalCollectionRecord>;
+  /**
+   * Records a finished cleanup: a `delete_pending` or `cleanup_failed` record becomes `deleted`. A due `failed_build`
+   * record keeps its status and the job's error (`cleanupError`); only its `deleteAfter` is cleared, so it is never
+   * due again. Any other record is an error.
+   */
   markPhysicalCollectionDeleted(name: string): Promise<void>;
-  /** Records a failed cleanup; `retryAfter` (ISO) postpones the next attempt (backoff), else it stays due. */
+  /**
+   * Records a failed cleanup; `retryAfter` (ISO) postpones the next attempt (backoff), else it stays due. The record
+   * becomes `cleanup_failed` with the error, except a due `failed_build` one: it keeps its status and the job's error.
+   */
   markPhysicalCollectionCleanupFailed(name: string, error: string, retryAfter?: string): Promise<void>;
+  /**
+   * What the cleanup has to delete now, oldest due first: `delete_pending` and `cleanup_failed` records, and
+   * `failed_build` records that have not had their one pass yet (a build that failed may have left its index).
+   */
   listDuePhysicalCollectionsForCleanup(nowIso: string, limit: number): Promise<PhysicalCollectionRecord[]>;
   /**
    * Names of the physical collections that still have (or are about to have) data: every status except `deleted` and
