@@ -740,6 +740,10 @@ export function removeOverlappingSources(sources: RagSource[]): RagSource[] {
   });
 }
 
+/**
+ * The label of a source names its file and location only. The reader type (`type=markdown`) is not in it: the file
+ * name says as much, and a small chat model answered "Which file formats can I index?" with that label.
+ */
 function formatContext(sources: RagSource[]): string {
   return sources
     .map((source, index) => {
@@ -748,7 +752,6 @@ function formatContext(sources: RagSource[]): string {
         `Source ${index + 1}`,
         source.sourcePath ? `file=${source.sourcePath}` : undefined,
         location ? `location=${location}` : undefined,
-        source.sourceType ? `type=${source.sourceType}` : undefined,
       ]
         .filter(Boolean)
         .join(" | ");

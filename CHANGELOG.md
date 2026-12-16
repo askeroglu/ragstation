@@ -4,6 +4,10 @@ What each release changed. The Docker image `ghcr.io/kmkarakaya/ragstation:lates
 
 Before 1.0, a release may change the API or settings in ways that need action; its notes then say what to do (for example re-index a collection).
 
+## Unreleased
+
+- **The prompt's source labels no longer end with the reader type.** Each passage sent to the chat model in `/query` was labelled `Source 1 | file=... | location=... | type=markdown`. A small chat model answered "Which file formats can I index?", the question the sample documents suggest, with that label ("type=markdown"). The file name already says as much, so the label is now `Source 1 | file=... | location=...`. Only the prompt changes: `sources[].sourceType` stays in the API responses, and no collection needs a re-index.
+
 ## 0.11.1 (2026-12-15)
 
 Maintenance only: nothing to do after updating, and no collection needs a re-index.

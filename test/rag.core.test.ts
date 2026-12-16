@@ -144,9 +144,11 @@ describe("retrieveSources", () => {
     assert.equal("pageNumber" in txt || "pageEnd" in txt || "slideNumber" in txt, false);
 
     const prompt = buildSystemPrompt(result.sources);
-    assert.match(prompt, /Source 1 \| file=data\/h\.pdf \| location=pages 2-3 \| type=pdf/);
-    assert.match(prompt, /Source 2 \| file=data\/o\.xlsx \| location=sheet Offices, rows 2-21 \| type=xlsx/);
-    assert.match(prompt, /Source 3 \| file=data\/n\.txt \| type=text\n/);
+    assert.match(prompt, /Source 1 \| file=data\/h\.pdf \| location=pages 2-3\n/);
+    assert.match(prompt, /Source 2 \| file=data\/o\.xlsx \| location=sheet Offices, rows 2-21\n/);
+    assert.match(prompt, /Source 3 \| file=data\/n\.txt\n/);
+    // No reader type in the label: a small chat model gave "type=markdown" as the answer to a question about formats.
+    assert.doesNotMatch(prompt, /type=/);
   });
 });
 
