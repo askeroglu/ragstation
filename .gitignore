@@ -4,6 +4,7 @@ dist/
 .rag_index/
 chroma_data/
 pgvector_data/
+qdrant_data/
 npm-debug.log*
 *.log
 data/*.sqlite

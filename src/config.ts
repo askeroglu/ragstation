@@ -48,6 +48,7 @@ export const MACHINE_ENV = {
   chromaUrl: "RAG_CHROMA_URL",
   vectorStore: "RAG_VECTOR_STORE",
   pgvectorUrl: "RAG_PGVECTOR_URL",
+  qdrantUrl: "RAG_QDRANT_URL",
   embeddingCacheDir: "RAG_EMBEDDING_CACHE_DIR",
   builtinThreads: "RAG_EMBEDDING_BUILTIN_THREADS",
   sampleCollection: "RAG_SAMPLE_COLLECTION",
@@ -56,20 +57,21 @@ export const MACHINE_ENV = {
 } as const;
 
 /** The vector databases a server can use; one per server, chosen in .env (RAG_VECTOR_STORE). */
-export const VECTOR_STORES = ["chroma", "pgvector"] as const;
+export const VECTOR_STORES = ["chroma", "pgvector", "qdrant"] as const;
 export type VectorStoreType = (typeof VECTOR_STORES)[number];
 
 /**
  * RAG_VECTOR_STORE and the address of the database it names. Chroma keeps RAG_CHROMA_URL (with its default);
  * pgvector has no default address, because a connection string names a user and a database of the operator's.
  */
-function vectorStoreSettings(env: NodeJS.ProcessEnv): { vectorStore: VectorStoreType; pgvectorUrl: string | null } {
+function vectorStoreSettings(env: NodeJS.ProcessEnv): { vectorStore: VectorStoreType; pgvectorUrl: string | null; qdrantUrl: string | null } {
   const value = (envValue(env, MACHINE_ENV.vectorStore) ?? "chroma").toLowerCase();
   if (!(VECTOR_STORES as readonly string[]).includes(value)) {
     throw new Error(`Invalid ${MACHINE_ENV.vectorStore}: expected one of ${VECTOR_STORES.join(", ")}, got "${value}".`);
   }
   const vectorStore = value as VectorStoreType;
-  if (vectorStore !== "pgvector") return { vectorStore, pgvectorUrl: null };
+  if (vectorStore === "qdrant") return { vectorStore, pgvectorUrl: null, qdrantUrl: requiredHttpUrl(env, MACHINE_ENV.qdrantUrl, "http://localhost:6333") };
+  if (vectorStore !== "pgvector") return { vectorStore, pgvectorUrl: null, qdrantUrl: null };
   const pgvectorUrl = envValue(env, MACHINE_ENV.pgvectorUrl);
   if (!pgvectorUrl) {
     throw new Error(
@@ -86,7 +88,19 @@ function vectorStoreSettings(env: NodeJS.ProcessEnv): { vectorStore: VectorStore
     // The value is not echoed: a connection string carries a password.
     throw new Error(`Invalid ${MACHINE_ENV.pgvectorUrl}: expected a connection string such as postgres://user:password@localhost:5432/ragstation.`);
   }
-  return { vectorStore, pgvectorUrl };
+  return { vectorStore, pgvectorUrl, qdrantUrl: null };
+}
+
+/** The HTTP address a chosen store needs: required (no default database address), and a URL. */
+function requiredHttpUrl(env: NodeJS.ProcessEnv, name: string, example: string): string {
+  const value = envValue(env, name);
+  if (!value) {
+    throw new Error(`${MACHINE_ENV.vectorStore}=${envValue(env, MACHINE_ENV.vectorStore)?.toLowerCase()} needs ${name}, an address such as ${example}.`);
+  }
+  if (!z.url({ protocol: /^https?$/ }).safeParse(value).success) {
+    throw new Error(`Invalid ${name}: expected an address such as ${example}, got "${value}".`);
+  }
+  return value;
 }
 
 function envValue(env: NodeJS.ProcessEnv, name: string): string | undefined {
@@ -194,7 +208,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, cwd = process.c
   if (!z.url().safeParse(chromaUrl).success) {
     throw new Error(`Invalid ${MACHINE_ENV.chromaUrl}: expected a URL such as http://localhost:8000, got "${chromaUrl}".`);
   }
-  const { vectorStore, pgvectorUrl } = vectorStoreSettings(env);
+  const { vectorStore, pgvectorUrl, qdrantUrl } = vectorStoreSettings(env);
   const defaults = SETTING_DEFAULTS;
   const collectionDefaults = {
     distanceMetric: defaults.distanceMetric,
@@ -217,6 +231,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, cwd = process.c
     vectorStore,
     /** PostgreSQL connection string of the pgvector store (RAG_PGVECTOR_URL); null unless vectorStore is pgvector. */
     pgvectorUrl,
+    /** Address of the Qdrant store (RAG_QDRANT_URL, its REST API); null unless vectorStore is qdrant. */
+    qdrantUrl,
     embedding: {
       /** Where built-in models are downloaded and cached. */
       cacheDir: path.resolve(cwd, envValue(env, MACHINE_ENV.embeddingCacheDir) ?? "models"),

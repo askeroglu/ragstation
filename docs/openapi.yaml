@@ -3322,7 +3322,7 @@ components:
                     type:
                       type: string
                       description: >-
-                        The kind of vector database in use (chroma or pgvector); another adapter reports its own.
+                        The kind of vector database in use (chroma, pgvector or qdrant); another adapter reports its own.
                         It comes from the adapter the server runs, never from a fixed value.
             chat:
               type: object
@@ -3351,7 +3351,7 @@ components:
               enum: [tenant, none]
             vectorStoreUrl:
               type: string
-              description: The address of the vector database in use (RAG_CHROMA_URL or RAG_PGVECTOR_URL).
+              description: The address of the vector database in use (RAG_CHROMA_URL, RAG_PGVECTOR_URL or RAG_QDRANT_URL).
         diagnostics:
           type: object
           required: [full, strictHttpStatus, fullStrict]
@@ -3452,7 +3452,7 @@ components:
           enum: [tenant, none]
         vectorStoreUrl:
           type: string
-          description: The address of the vector database in use (RAG_CHROMA_URL or RAG_PGVECTOR_URL).
+          description: The address of the vector database in use (RAG_CHROMA_URL, RAG_PGVECTOR_URL or RAG_QDRANT_URL).
         vectorStoreLatencyMs:
           type: integer
         capabilities:
@@ -3494,7 +3494,7 @@ components:
               properties:
                 type:
                   type: string
-                  description: The kind of vector database in use (chroma or pgvector), from the running adapter.
+                  description: The kind of vector database in use (chroma, pgvector or qdrant), from the running adapter.
               additionalProperties: true
             registry:
               type: object
@@ -3805,7 +3805,7 @@ components:
             sourceFolder) and the next re-index rebuilds everything.
         vectorStore:
           type: string
-          enum: [chroma, pgvector]
+          enum: [chroma, pgvector, qdrant]
           description: >-
             The vector database the index was built in (activeSnapshot) or that this server uses (desiredSnapshot,
             the machine setting RAG_VECTOR_STORE). Always present; an index built before it was recorded counts as

@@ -73,6 +73,16 @@ describe("machine settings (.env) and the defaults", () => {
     );
   });
 
+  it("chooses qdrant with its address, which it requires", () => {
+    const qdrant = loadConfig({ RAG_VECTOR_STORE: "qdrant", RAG_QDRANT_URL: "http://qdrant:6333" });
+    assert.equal(qdrant.vectorStore, "qdrant");
+    assert.equal(qdrant.qdrantUrl, "http://qdrant:6333");
+    assert.equal(qdrant.pgvectorUrl, null);
+    assert.equal(loadConfig({ RAG_QDRANT_URL: "http://qdrant:6333" }).qdrantUrl, null, "ignored on a Chroma server");
+    assert.throws(() => loadConfig({ RAG_VECTOR_STORE: "qdrant" }), /RAG_VECTOR_STORE=qdrant needs RAG_QDRANT_URL/);
+    assert.throws(() => loadConfig({ RAG_VECTOR_STORE: "qdrant", RAG_QDRANT_URL: "qdrant:6333" }), /Invalid RAG_QDRANT_URL/);
+  });
+
   it("built-in threads: 0 (the default) is automatic, half of the CPUs, 1 to 8", () => {
     assert.equal(resolveBuiltinThreads(0, 12), 6);
     assert.equal(resolveBuiltinThreads(0, 1), 1);

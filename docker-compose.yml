@@ -11,8 +11,10 @@
 # Chroma is the vector database by default. PostgreSQL with pgvector instead (optional, one database per server):
 # set RAG_VECTOR_STORE=pgvector and RAG_PGVECTOR_URL in .env, and either point RAG_PGVECTOR_URL at your own
 # PostgreSQL or start the `pgvector` service below with `docker compose --profile pgvector up -d` (then
-# RAG_PGVECTOR_URL=postgres://ragstation:<PGVECTOR_PASSWORD>@pgvector:5432/ragstation). Existing collections show
-# that they need a re-index after a switch; see docs/configuration.md.
+# RAG_PGVECTOR_URL=postgres://ragstation:<PGVECTOR_PASSWORD>@pgvector:5432/ragstation). Qdrant the same way:
+# RAG_VECTOR_STORE=qdrant and RAG_QDRANT_URL (your own Qdrant, or `docker compose --profile qdrant up -d` and
+# RAG_QDRANT_URL=http://qdrant:6333). Existing collections show that they need a re-index after a switch; see
+# docs/configuration.md.
 #
 # First start: `docker compose logs backend` shows a setup code. Open http://localhost:3010/admin and create the
 # first admin with it. A "Sample documents" collection is created and indexed on the first start. Create your own
@@ -60,6 +62,17 @@ services:
       - ./pgvector_data:/var/lib/postgresql/data
     restart: unless-stopped
 
+  # Optional: only with `--profile qdrant` (see the top of this file). Its REST port is published on this computer's
+  # loopback only (QDRANT_HOST_PORT, default 6333).
+  qdrant:
+    image: qdrant/qdrant:v1.20.0
+    profiles: ["qdrant"]
+    ports:
+      - "127.0.0.1:${QDRANT_HOST_PORT:-6333}:6333"
+    volumes:
+      - ./qdrant_data:/qdrant/storage
+    restart: unless-stopped
+
   backend:
     image: ghcr.io/kmkarakaya/ragstation:latest
     build: .
@@ -67,9 +80,10 @@ services:
       - "${BACKEND_HOST_PORT:-3010}:3010"
     environment:
       RAG_CHROMA_URL: http://chroma:8000
-      # The vector database: empty = chroma; pgvector needs RAG_PGVECTOR_URL (see the top of this file).
+      # The vector database: empty = chroma; pgvector needs RAG_PGVECTOR_URL, qdrant RAG_QDRANT_URL (see the top).
       RAG_VECTOR_STORE: ${RAG_VECTOR_STORE:-}
       RAG_PGVECTOR_URL: ${RAG_PGVECTOR_URL:-}
+      RAG_QDRANT_URL: ${RAG_QDRANT_URL:-}
       # CPU threads of the built-in embedding model (empty or 0 = automatic).
       RAG_EMBEDDING_BUILTIN_THREADS: ${RAG_EMBEDDING_BUILTIN_THREADS:-}
       # Set to false to skip the sample collection on the first start.

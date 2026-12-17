@@ -6,6 +6,7 @@ import { PGVectorStore, type DistanceStrategy } from "@langchain/pgvector";
 import pg from "pg";
 import type { DistanceMetric, ResolvedConfig } from "../config.js";
 import { withTimeoutAndAbort } from "../observability/timeout.js";
+import { toSearchedMetadata, toStoredMetadata } from "./storedMetadata.js";
 import {
   CHUNK_DISTANCE_KEY,
   CollectionNotFoundError,
@@ -174,37 +175,6 @@ async function pgCall<T>(collectionName: string, run: () => Promise<T>, options:
   }
 }
 
-/** The stored form of a chunk's metadata, the same as the Chroma adapter's: `loc.lines` flat as `locFrom`/`locTo`. */
-function storedMetadata(metadata: unknown): Record<string, unknown> {
-  const source = isRecord(metadata) ? metadata : {};
-  const loc = source.loc;
-  const lines = isRecord(loc) ? loc.lines : undefined;
-  const locFrom = isRecord(lines) ? lines.from : undefined;
-  const locTo = isRecord(lines) ? lines.to : undefined;
-  const stored: Record<string, unknown> = {
-    ...source,
-    ...(locFrom !== undefined ? { locFrom } : {}),
-    ...(locTo !== undefined ? { locTo } : {}),
-  };
-  if (stored.loc) delete stored.loc;
-  // jsonb cannot hold the NUL character; one extracted from a file would fail the whole write.
-  for (const [key, value] of Object.entries(stored)) {
-    if (typeof value === "string") stored[key] = value.replace(/\u0000/g, "");
-  }
-  return stored;
-}
-
-/** What a search returns, the same as the Chroma adapter: `loc.lines` rebuilt when both stored keys are truthy. */
-function searchedMetadata(stored: unknown): Record<string, unknown> {
-  let metadata = isRecord(stored) ? { ...stored } : {};
-  if (metadata.locFrom && metadata.locTo) {
-    metadata = { ...metadata, loc: { lines: { from: metadata.locFrom, to: metadata.locTo } } };
-    delete metadata.locFrom;
-    delete metadata.locTo;
-  }
-  return metadata;
-}
-
 /**
  * The connection string with `hnsw.ef_search` set for every connection it opens (see HNSW_EF_SEARCH), added to the
  * `options` the operator's own string may already carry (a search_path, for example).
@@ -270,7 +240,7 @@ export class RagstationPgVectorStore extends PGVectorStore {
     const ids = options?.ids ?? vectors.map(() => randomUUID());
     const stored = documents.map((document) => new Document({
       pageContent: document.pageContent,
-      metadata: storedMetadata(document.metadata),
+      metadata: toStoredMetadata(document.metadata, { stripNul: true }),
     }));
     await pgCall(name, () => super.addVectors(vectors, stored, { ids }));
   }
@@ -285,7 +255,7 @@ export class RagstationPgVectorStore extends PGVectorStore {
     this.distanceStrategy = metric.strategy;
     const results = await pgCall(name, () => super.similaritySearchVectorWithScore(query, k, filter as never));
     return results.map(([document, raw]) => [
-      new Document({ id: document.id, pageContent: document.pageContent, metadata: searchedMetadata(document.metadata) }),
+      new Document({ id: document.id, pageContent: document.pageContent, metadata: toSearchedMetadata(document.metadata) }),
       metric.toDistance(Number(raw)),
     ]);
   }

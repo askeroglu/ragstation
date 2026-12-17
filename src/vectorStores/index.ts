@@ -1,6 +1,7 @@
 import type { ResolvedConfig } from "../config.js";
 import { chromaVectorStoreAdapter, createChromaVectorStoreAdapter } from "./chroma.js";
 import { createPgvectorVectorStoreAdapter } from "./pgvector.js";
+import { createQdrantVectorStoreAdapter } from "./qdrant.js";
 import type { VectorStoreAdapter } from "./types.js";
 
 /**
@@ -11,10 +12,10 @@ import type { VectorStoreAdapter } from "./types.js";
 const adapters = new WeakMap<ResolvedConfig, VectorStoreAdapter>();
 
 export function vectorStoreAdapterFor(runtimeConfig: ResolvedConfig): VectorStoreAdapter {
-  if (runtimeConfig.vectorStore !== "pgvector") return chromaVectorStoreAdapter(runtimeConfig);
+  if (runtimeConfig.vectorStore === "chroma") return chromaVectorStoreAdapter(runtimeConfig);
   let adapter = adapters.get(runtimeConfig);
   if (!adapter) {
-    adapter = createPgvectorVectorStoreAdapter(runtimeConfig);
+    adapter = createVectorStoreAdapter(runtimeConfig);
     adapters.set(runtimeConfig, adapter);
   }
   return adapter;
@@ -25,9 +26,14 @@ export function vectorStoreAdapterFor(runtimeConfig: ResolvedConfig): VectorStor
  * (`npm run index`).
  */
 export function createVectorStoreAdapter(runtimeConfig: ResolvedConfig): VectorStoreAdapter {
-  return runtimeConfig.vectorStore === "pgvector"
-    ? createPgvectorVectorStoreAdapter(runtimeConfig)
-    : createChromaVectorStoreAdapter(runtimeConfig);
+  switch (runtimeConfig.vectorStore) {
+    case "pgvector":
+      return createPgvectorVectorStoreAdapter(runtimeConfig);
+    case "qdrant":
+      return createQdrantVectorStoreAdapter(runtimeConfig);
+    case "chroma":
+      return createChromaVectorStoreAdapter(runtimeConfig);
+  }
 }
 
 /**
@@ -35,6 +41,7 @@ export function createVectorStoreAdapter(runtimeConfig: ResolvedConfig): VectorS
  * user and a password (and may carry more in its query), so only its scheme, host, port and database are shown.
  */
 export function vectorStoreDisplayUrl(runtimeConfig: ResolvedConfig): string {
+  if (runtimeConfig.vectorStore === "qdrant" && runtimeConfig.qdrantUrl) return withoutCredentials(runtimeConfig.qdrantUrl);
   if (runtimeConfig.vectorStore !== "pgvector" || !runtimeConfig.pgvectorUrl) return runtimeConfig.chromaUrl;
   try {
     const url = new URL(runtimeConfig.pgvectorUrl);
@@ -44,3 +51,13 @@ export function vectorStoreDisplayUrl(runtimeConfig: ResolvedConfig): string {
   }
 }
 
+
+/** An HTTP address without a user, a password or a query (they may carry credentials). */
+function withoutCredentials(address: string): string {
+  try {
+    const url = new URL(address);
+    return `${url.protocol}//${url.host}${url.pathname.replace(/\/+$/, "")}`;
+  } catch {
+    return address;
+  }
+}

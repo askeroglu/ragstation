@@ -21,6 +21,8 @@ describe("vectorStores: choosing the database", () => {
     assert.equal(typeof adapter.close, "function", "an adapter with a connection pool closes it");
     await adapter.close?.();
 
+    assert.equal(vectorStoreAdapterFor(loadConfig({ RAG_VECTOR_STORE: "qdrant", RAG_QDRANT_URL: "http://qdrant:6333" })).type, "qdrant");
+
     // A process that owns its adapter (npm run index) gets its own, not the shared one.
     const own = createVectorStoreAdapter(pgvector);
     assert.notEqual(own, vectorStoreAdapterFor(pgvector));
@@ -32,6 +34,10 @@ describe("vectorStores: choosing the database", () => {
     assert.equal(vectorStoreDisplayUrl(loadConfig({ RAG_CHROMA_URL: "http://chroma:8000" })), "http://chroma:8000");
     const shown = vectorStoreDisplayUrl(pgvectorConfig());
     assert.equal(shown, "postgres://db.internal:5433/rag");
+    assert.equal(
+      vectorStoreDisplayUrl(loadConfig({ RAG_VECTOR_STORE: "qdrant", RAG_QDRANT_URL: "https://user:secret@qdrant.internal/api/?key=x" })),
+      "https://qdrant.internal/api",
+    );
   });
 
   it("sets hnsw.ef_search for every connection, next to the options the connection string has", () => {

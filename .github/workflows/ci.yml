@@ -1,5 +1,5 @@
 # Tests on every push and pull request: unit and acceptance tests, integration tests against Chroma and against
-# pgvector (the versions in docker-compose.yml) and, on pull requests, a Docker image build. `ci-ok` sums them up and is the check a pull request
+# each other vector database (the versions in docker-compose.yml) and, on pull requests, a Docker image build. `ci-ok` sums them up and is the check a pull request
 # needs before it can be merged into main. On main (image tag edge) and on v* tags (latest and the version) CI also
 # publishes the backend image to ghcr.io, which docker-compose.yml pulls. After the first publish, make the package
 # public once: GitHub -> your profile -> Packages -> ragstation -> Package settings -> Change visibility.
@@ -87,13 +87,27 @@ jobs:
         if: failure()
         run: docker compose logs chroma
 
-  integration-pgvector:
-    # The same integration tests with PostgreSQL + pgvector as the server's vector store (RAG_VECTOR_STORE=pgvector),
-    # plus the conformance suite against it (test/integration/vectorStores.pgvector.test.ts). Chroma runs too: the
-    # tests of the Chroma adapter itself need it.
-    name: Integration tests (pgvector)
+  integration-stores:
+    # The same integration tests with another vector database as the server's store (RAG_VECTOR_STORE), plus the
+    # conformance suite against it (test/integration/vectorStores.<store>.test.ts). Chroma runs too: the tests of the
+    # Chroma adapter itself need it. The databases come from docker-compose.yml, each from its optional profile.
+    name: Integration tests (${{ matrix.store }})
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - store: pgvector
+            ready: docker compose --profile pgvector exec -T pgvector pg_isready -U ragstation -d ragstation
+            env: |
+              RAG_PGVECTOR_URL=postgres://ragstation:ci-not-a-secret@localhost:5432/ragstation
+              RAG_TEST_PGVECTOR_URL=postgres://ragstation:ci-not-a-secret@localhost:5432/ragstation
+          - store: qdrant
+            ready: curl -sf http://localhost:6333/readyz
+            env: |
+              RAG_QDRANT_URL=http://localhost:6333
+              RAG_TEST_QDRANT_URL=http://localhost:6333
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -111,30 +125,34 @@ jobs:
         with:
           path: models
           key: models-${{ runner.os }}-embeddinggemma-2-ONNX-v1
-      - name: Start Chroma and pgvector
-        # The versions come from docker-compose.yml only (the pgvector service is its optional profile). The
+      - name: Start Chroma and ${{ matrix.store }}
+        # The versions come from docker-compose.yml only (each database is its optional profile). The pgvector
         # service has no default password; this container lives and dies with the runner.
         env:
           PGVECTOR_PASSWORD: ci-not-a-secret
-        run: docker compose --profile pgvector up -d chroma pgvector
-      - name: Wait for Chroma and PostgreSQL
+        run: docker compose --profile ${{ matrix.store }} up -d chroma ${{ matrix.store }}
+      - name: Wait for Chroma and ${{ matrix.store }}
+        env:
+          READY: ${{ matrix.ready }}
         run: |
           for i in $(seq 1 30); do
-            curl -sf http://localhost:8000/api/v2/heartbeat >/dev/null \
-              && docker compose --profile pgvector exec -T pgvector pg_isready -U ragstation -d ragstation && exit 0
+            curl -sf http://localhost:8000/api/v2/heartbeat >/dev/null && sh -c "$READY" && exit 0
             sleep 2
           done
-          echo "Chroma or PostgreSQL did not answer within 60 seconds"
+          echo "Chroma or ${{ matrix.store }} did not answer within 60 seconds"
           exit 1
+      - name: Store settings
+        env:
+          STORE_ENV: ${{ matrix.env }}
+        run: |
+          echo "RAG_VECTOR_STORE=${{ matrix.store }}" >> "$GITHUB_ENV"
+          printf '%s\n' "$STORE_ENV" >> "$GITHUB_ENV"
       - run: npm run test:integration
         env:
           RAG_CHROMA_URL: http://localhost:8000
-          RAG_VECTOR_STORE: pgvector
-          RAG_PGVECTOR_URL: postgres://ragstation:ci-not-a-secret@localhost:5432/ragstation
-          RAG_TEST_PGVECTOR_URL: postgres://ragstation:ci-not-a-secret@localhost:5432/ragstation
       - name: Database logs
         if: failure()
-        run: docker compose --profile pgvector logs chroma pgvector
+        run: docker compose --profile ${{ matrix.store }} logs chroma ${{ matrix.store }}
 
   docker-build:
     name: Docker image builds
@@ -156,7 +174,7 @@ jobs:
     # The one required check for merging into main: green only when every job above passed
     # (docker-build runs on pull requests only, so it may be skipped on pushes).
     name: ci-ok
-    needs: [test, integration, integration-pgvector, docker-build]
+    needs: [test, integration, integration-stores, docker-build]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -164,14 +182,14 @@ jobs:
         env:
           TEST: ${{ needs.test.result }}
           INTEGRATION: ${{ needs.integration.result }}
-          INTEGRATION_PGVECTOR: ${{ needs.integration-pgvector.result }}
+          INTEGRATION_STORES: ${{ needs.integration-stores.result }}
           DOCKER_BUILD: ${{ needs.docker-build.result }}
           EVENT: ${{ github.event_name }}
         run: |
-          echo "test: $TEST, integration: $INTEGRATION, integration-pgvector: $INTEGRATION_PGVECTOR, docker-build: $DOCKER_BUILD ($EVENT)"
+          echo "test: $TEST, integration: $INTEGRATION, integration-stores: $INTEGRATION_STORES, docker-build: $DOCKER_BUILD ($EVENT)"
           [ "$TEST" = success ] || exit 1
           [ "$INTEGRATION" = success ] || exit 1
-          [ "$INTEGRATION_PGVECTOR" = success ] || exit 1
+          [ "$INTEGRATION_STORES" = success ] || exit 1
           if [ "$EVENT" = pull_request ]; then
             [ "$DOCKER_BUILD" = success ] || exit 1
           else
@@ -179,7 +197,7 @@ jobs:
           fi
 
   publish:
-    needs: [test, integration, integration-pgvector]
+    needs: [test, integration, integration-stores]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
