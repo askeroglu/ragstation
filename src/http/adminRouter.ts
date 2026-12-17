@@ -62,7 +62,7 @@ import { registerAccessKeyRoutes } from "./accessKeyRoutes.js";
 import { registerLocalModelRoutes } from "./localModelRoutes.js";
 import { registerSnippetRoutes } from "./snippetRoutes.js";
 import { assertEmbeddingAvailable } from "./modelAvailability.js";
-import { chromaVectorStoreAdapter } from "../vectorStores/chroma.js";
+import { vectorStoreAdapterFor } from "../vectorStores/index.js";
 import type { VectorStoreAdapter } from "../vectorStores/types.js";
 import {
   MAX_FILES_PER_UPLOAD,
@@ -235,7 +235,7 @@ export function createAdminRouter(deps: AppDependencies, runtimeConfig: Resolved
   const router = express.Router({ caseSensitive: true });
   // The app's one vector store adapter (createApp fills it in from the server's); the config-built one is only a
   // fallback for a router built without app.locals.dependencies.
-  const vectorStoreAdapter = deps.vectorStoreAdapter ?? chromaVectorStoreAdapter(runtimeConfig);
+  const vectorStoreAdapter = deps.vectorStoreAdapter ?? vectorStoreAdapterFor(runtimeConfig);
 
   /** Server-side progress of a queued or running job (from its events); finished jobs have none. */
   async function loadActiveJobProgress(context: RequestContext, job: IndexJob): Promise<IndexJobProgressSummary | undefined> {

@@ -1,7 +1,7 @@
 import type { Request } from "express";
 import type { RequestContext } from "../http/requestContext.js";
 import type { CollectionRegistry, RagCollection } from "./types.js";
-import { chromaVectorStoreAdapter } from "../vectorStores/chroma.js";
+import { vectorStoreAdapterFor } from "../vectorStores/index.js";
 import type { VectorStoreAdapter } from "../vectorStores/types.js";
 import { HttpError } from "../http/errors.js";
 import { assertCollectionReadable, RagQueryError } from "../rag.js";
@@ -80,7 +80,7 @@ export async function resolveReadableCollection(
   const activePhysicalCollection = collection.activePhysicalCollection as string;
 
   try {
-    const adapter = options?.vectorStoreAdapter ?? chromaVectorStoreAdapter(runtimeConfig);
+    const adapter = options?.vectorStoreAdapter ?? vectorStoreAdapterFor(runtimeConfig);
     // The same mapping every other readability check gets (a timeout stays the 503 it always was, never a 500).
     await assertCollectionReadable((checkInput) => adapter.assertReadable(checkInput), {
       name: activePhysicalCollection,

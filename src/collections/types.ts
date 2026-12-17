@@ -93,6 +93,12 @@ export type CollectionIndexSnapshot = {
   ocrLanguages?: string[] | null;
   /** Source folder the index was built from (null = uploaded documents). Absent in older snapshots = null. */
   sourceFolder?: string | null;
+  /**
+   * The vector database the index lives in (`VectorStoreAdapter.type`: "chroma", "pgvector"). The desired one is the
+   * server's (RAG_VECTOR_STORE), so a server switched to another database shows every collection reindex_required.
+   * Absent in snapshots from before it = "chroma" (the only database there was).
+   */
+  vectorStore?: string;
 };
 
 export type CollectionIndexState = {
@@ -203,6 +209,7 @@ export type FullReindexReason =
   | "embedding_changed"
   | "chunk_settings_changed"
   | "distance_metric_changed"
+  | "vector_store_changed"
   | "ocr_changed"
   | "active_index_unreadable"
   | "active_index_incomplete";
@@ -453,6 +460,8 @@ export type IndexBuildSettings = {
   formatVersion: number;
   formatFingerprint?: string;
   embeddingEndpoint?: string | null;
+  /** The vector database the index was built in (the adapter's type). */
+  vectorStore?: string;
   ocr: boolean;
   /** The normalized languages OCR used; null when OCR was off. */
   ocrLanguages: string[] | null;

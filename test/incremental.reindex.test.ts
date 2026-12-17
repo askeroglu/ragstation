@@ -60,6 +60,9 @@ describe("decideIndexMode", () => {
       [{ ...same, chunkSize: 300 }, "chunk_settings_changed"],
       [{ ...same, chunkOverlap: 0 }, "chunk_settings_changed"],
       [{ ...same, distanceMetric: "cosine" }, "distance_metric_changed"],
+      // The server now writes to another database: the active index is not there to copy from.
+      [{ ...same, vectorStore: "pgvector" }, "vector_store_changed"],
+      [{ ...same, activeSnapshot: { ...snapshot, vectorStore: "pgvector" }, vectorStore: "chroma" }, "vector_store_changed"],
       // OCR settings shape the chunks of scanned files. A snapshot without them means OCR was off.
       [{ ...same, ocr: true, ocrLanguages: ["eng"] }, "ocr_changed"],
       [{
@@ -92,6 +95,11 @@ describe("decideIndexMode", () => {
     for (const [input, reason] of cases) {
       assert.deepEqual(decideIndexMode(input), { mode: "full", fullReason: reason }, reason);
     }
+  });
+
+  it("copies from an index in the same database; a snapshot without one is chroma", () => {
+    assert.equal(decideIndexMode({ ...same, vectorStore: "chroma" }).mode, "incremental");
+    assert.equal(decideIndexMode({ ...same, activeSnapshot: { ...snapshot, vectorStore: "pgvector" }, vectorStore: "pgvector" }).mode, "incremental");
   });
 
   it("is incremental when OCR settings are effectively unchanged", () => {
@@ -418,6 +426,8 @@ describe("incremental re-index", () => {
       embeddingEndpoint: null,
       ocr: false,
       ocrLanguages: null,
+      // The database the build wrote to (the default adapter of this test's config).
+      vectorStore: "chroma",
     });
   });
 

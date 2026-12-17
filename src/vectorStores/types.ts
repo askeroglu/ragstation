@@ -218,4 +218,10 @@ export type VectorStoreAdapter = {
   openIndexReader(collectionName: string): IndexReader;
   /** The LangChain `VectorStore` of a collection: writing (addVectors/addDocuments) and similarity search. */
   vectorStore(collectionName: string, embeddings: EmbeddingsInterface): VectorStore;
+  /**
+   * Releases what the adapter holds open (a connection pool, for example); the server's shutdown calls it once,
+   * after the jobs and the HTTP server have stopped. An adapter that holds nothing (Chroma, the in-memory one) has
+   * none.
+   */
+  close?(): Promise<void>;
 };

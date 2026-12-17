@@ -5,7 +5,7 @@ import { isAdminUserStore } from "./admin/users.js";
 import type { CollectionRegistry } from "./collections/types.js";
 import { createSqliteCollectionRegistry } from "./collections/sqliteRegistry.js";
 import { createIndexJobRunner, type IndexJobRunner } from "./indexing/jobRunner.js";
-import { chromaVectorStoreAdapter } from "./vectorStores/chroma.js";
+import { vectorStoreAdapterFor } from "./vectorStores/index.js";
 import type { VectorStoreAdapter } from "./vectorStores/types.js";
 import { createFolderScanCycle } from "./indexing/folderScan.js";
 import { cleanupRetiredPhysicalCollections, sweepOrphanKeywordTables } from "./indexing/cleanup.js";
@@ -218,7 +218,7 @@ export async function startServer(input: {
   staleJobCheckIntervalMs?: number;
 } = {}) {
   const runtimeConfig = input.runtimeConfig ?? config;
-  const registry = input.registry ?? createSqliteCollectionRegistry({ dbPath: runtimeConfig.registryPath });
+  const registry = input.registry ?? createSqliteCollectionRegistry({ dbPath: runtimeConfig.registryPath, vectorStore: runtimeConfig.vectorStore });
   const keywordIndex = input.keywordIndex
     ?? (input.registry ? undefined : new SqliteKeywordIndex(keywordIndexPath(runtimeConfig.registryPath)));
   const log = input.log ?? console;
@@ -226,8 +226,8 @@ export async function startServer(input: {
   await loadStoredSettings(registry, runtimeConfig, (message) => log.log(message));
   const rawLogEvent = input.logEvent ?? createConsoleLogSink();
   const logEvent = createPersistentOperationalLogSink(rawLogEvent, registry);
-  // One vector store adapter for the whole server (jobs, cleanup, the HTTP app): built from runtimeConfig.chromaUrl.
-  const vectorStoreAdapter = chromaVectorStoreAdapter(runtimeConfig);
+  // One vector store adapter for the whole server (jobs, cleanup, the HTTP app): the database RAG_VECTOR_STORE names.
+  const vectorStoreAdapter = vectorStoreAdapterFor(runtimeConfig);
   const jobRunner = input.jobRunner ?? createIndexJobRunner({
     registry,
     runtimeConfig,
@@ -319,13 +319,13 @@ export async function startServer(input: {
     clearInterval(staleJobTimer);
   };
 
-  return { app, server, registry, keywordIndex, jobRunner, startupMaintenancePromise, stopBackgroundChecks };
+  return { app, server, registry, keywordIndex, vectorStoreAdapter, jobRunner, startupMaintenancePromise, stopBackgroundChecks };
 }
 
 async function main(): Promise<void> {
   // A setting that moved to the admin panel stops the start, instead of being ignored without a word.
   assertNoRemovedSettings();
-  const { server, jobRunner, registry, keywordIndex, stopBackgroundChecks } = await startServer();
+  const { server, jobRunner, registry, keywordIndex, vectorStoreAdapter, stopBackgroundChecks } = await startServer();
 
   const shutdown = async (signal: string) => {
     console.log(`Received ${signal}. Starting graceful shutdown...`);
@@ -360,7 +360,8 @@ async function main(): Promise<void> {
       // The document parsing worker too (index jobs are done).
       await closeParsingWorker();
 
-      // 3. Close the keyword index and the registry
+      // 3. Close the vector store's connections (an adapter that holds some), the keyword index and the registry
+      await vectorStoreAdapter.close?.();
       keywordIndex?.close();
       if (registry) {
         registry.close?.();

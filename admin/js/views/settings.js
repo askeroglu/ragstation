@@ -4,8 +4,8 @@ import { clearNode, createButton, createEl, formatDateTime, setButtonLoading, sh
 import { elements, state } from "../state.js";
 
 // Settings: the server's settings (GET/PUT /v1/admin/settings). Every label, description, limit, default and option
-// comes from the API; a saved value applies at once. Only the machine (port, Chroma address, folders, CPU threads)
-// is set in .env.
+// comes from the API; a saved value applies at once. Only the machine (port, vector database address, folders, CPU
+// threads) is set in .env.
 
 const CARD = "rounded-lg border border-slate-200 bg-white p-6 shadow-xs";
 const CARD_TITLE = "text-sm font-bold uppercase text-slate-500";
@@ -101,7 +101,7 @@ export function renderSettings() {
     const canChange = canAdminAction("manageSettings");
     const intro = createEl("p", "text-sm text-slate-600",
         canChange
-            ? "Server settings for everyone who uses this server. A saved change applies at once; no restart. Only the machine (port, Chroma address, folders, CPU threads) is set in .env."
+            ? "Server settings for everyone who uses this server. A saved change applies at once; no restart. Only the machine (port, vector database address, folders, CPU threads) is set in .env."
             : "Server settings for everyone who uses this server. Only admins change them.");
     grid.appendChild(intro);
 

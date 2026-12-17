@@ -12,7 +12,7 @@ import {
   type ChatTarget,
 } from "./chat.js";
 import { config, type DistanceMetric, type ResolvedConfig } from "./config.js";
-import { chromaVectorStoreAdapter } from "./vectorStores/chroma.js";
+import { vectorStoreAdapterFor } from "./vectorStores/index.js";
 import { CHUNK_DISTANCE_KEY, CollectionNotFoundError, EmbeddingDimensionMismatchError, isCollectionNotFoundError, isVectorStoreUnreachableError, type VectorStoreAdapter } from "./vectorStores/types.js";
 import {
   BuiltinModelLoadError,
@@ -281,7 +281,7 @@ export async function addNeighbouringPassages(input: {
   const window = input.window ?? NEIGHBOUR_WINDOW_DEFAULT;
   const startedAt = Date.now();
   try {
-    const adapter = input.vectorStoreAdapter ?? chromaVectorStoreAdapter(runtimeConfig);
+    const adapter = input.vectorStoreAdapter ?? vectorStoreAdapterFor(runtimeConfig);
     const fetchChunks = input.fetchChunks ?? ((fetchInput: Parameters<NeighbourChunkFetcher>[0]) => adapter.chunksByIndexes({
       collectionName: fetchInput.collectionName,
       chunkIndexes: fetchInput.chunkIndexes,
@@ -641,7 +641,7 @@ export async function checkChromaHealth(
   options?: { collectionName?: string; vectorStoreAdapter?: VectorStoreAdapter },
 ): Promise<DependencyHealth> {
   const startedAt = Date.now();
-  const adapter = options?.vectorStoreAdapter ?? chromaVectorStoreAdapter(runtimeConfig);
+  const adapter = options?.vectorStoreAdapter ?? vectorStoreAdapterFor(runtimeConfig);
   const details: ChromaHealthDetails = {
     reachable: false,
   };
@@ -701,7 +701,7 @@ export function createVectorStore(input: {
     input.embeddingTarget ?? { provider: input.embeddingProvider, model: input.embeddingModel },
   );
 
-  const adapter = input.vectorStoreAdapter ?? chromaVectorStoreAdapter(runtimeConfig);
+  const adapter = input.vectorStoreAdapter ?? vectorStoreAdapterFor(runtimeConfig);
   return adapter.vectorStore(input.collectionName, embeddings);
 }
 
@@ -1066,7 +1066,7 @@ export async function retrieveSources(
   const reportStage = createStageReporter(options.onStage);
 
   try {
-    const adapter = options.vectorStoreAdapter ?? chromaVectorStoreAdapter(runtimeConfig);
+    const adapter = options.vectorStoreAdapter ?? vectorStoreAdapterFor(runtimeConfig);
     if (!options.collectionVerified) {
       await assertCollectionReadable((checkInput) => adapter.assertReadable(checkInput), {
         name: options.collectionName,
@@ -1136,7 +1136,7 @@ export async function retrieveSources(
         // More than k, so passages left out as repeats (removeOverlappingSources) can be replaced.
         vectorStore.similaritySearchVectorWithScore(queryVector, overFetchCount(rerankCount)),
         runtimeConfig.ragTimeoutMs,
-        "Chroma vector search",
+        "Vector store search",
         options.abortSignal,
       );
     } catch (error) {

@@ -19,6 +19,7 @@ import { normalizeEmbeddingServiceId } from "../collections/indexState.js";
 import { normalizeOcrLanguages, sameOcrLanguages } from "../ocr/settings.js";
 import { recommendedActionFor, unique } from "../readiness.js";
 import type { VectorStoreAdapter } from "../vectorStores/types.js";
+import { vectorStoreDisplayUrl } from "../vectorStores/index.js";
 import { HttpError } from "./errors.js";
 
 export type CollectionValidationIssue = {
@@ -507,7 +508,7 @@ export async function validateCollectionDraft(
     if (!chromaResult.ok) {
       blockers.push(makeIssue(
         "VECTOR_STORE_UNREACHABLE",
-        `The vector store is not reachable at ${runtimeConfig.chromaUrl}. ${chromaResult.error ?? ""}`.trim(),
+        `The vector store is not reachable at ${vectorStoreDisplayUrl(runtimeConfig)}. ${chromaResult.error ?? ""}`.trim(),
         runtimeConfig,
       ));
     }

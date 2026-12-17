@@ -52,6 +52,27 @@ describe("machine settings (.env) and the defaults", () => {
     assert.throws(() => loadConfig({ RAG_CHROMA_URL: "not a url" }), /Invalid RAG_CHROMA_URL/);
   });
 
+  it("chooses the vector database: chroma by default, pgvector with its connection string", () => {
+    const defaults = loadConfig({});
+    assert.equal(defaults.vectorStore, "chroma");
+    assert.equal(defaults.pgvectorUrl, null);
+    // A connection string is ignored on a Chroma server (only the chosen database's address is read).
+    assert.equal(loadConfig({ RAG_PGVECTOR_URL: "postgres://u:p@db:5432/rag" }).pgvectorUrl, null);
+
+    const pgvector = loadConfig({ RAG_VECTOR_STORE: "pgvector", RAG_PGVECTOR_URL: "postgres://u:p@db:5432/rag" });
+    assert.equal(pgvector.vectorStore, "pgvector");
+    assert.equal(pgvector.pgvectorUrl, "postgres://u:p@db:5432/rag");
+    assert.equal(loadConfig({ RAG_VECTOR_STORE: "PgVector", RAG_PGVECTOR_URL: "postgresql://db/rag" }).vectorStore, "pgvector");
+
+    assert.throws(() => loadConfig({ RAG_VECTOR_STORE: "milvus" }), /Invalid RAG_VECTOR_STORE: expected one of chroma, pgvector/);
+    assert.throws(() => loadConfig({ RAG_VECTOR_STORE: "pgvector" }), /RAG_VECTOR_STORE=pgvector needs RAG_PGVECTOR_URL/);
+    // A bad connection string is refused without echoing it: it may carry a password.
+    assert.throws(
+      () => loadConfig({ RAG_VECTOR_STORE: "pgvector", RAG_PGVECTOR_URL: "http://u:secret@db/rag" }),
+      (error: unknown) => /Invalid RAG_PGVECTOR_URL/.test(String(error)) && !String(error).includes("secret"),
+    );
+  });
+
   it("built-in threads: 0 (the default) is automatic, half of the CPUs, 1 to 8", () => {
     assert.equal(resolveBuiltinThreads(0, 12), 6);
     assert.equal(resolveBuiltinThreads(0, 1), 1);

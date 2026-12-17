@@ -8,7 +8,7 @@ import type { VectorStoreAdapter } from "../../src/vectorStores/types.js";
  * once, exactly as a connection to a database that is not running is. The port belongs to no machine and no test
  * run before it, and nothing is left listening, so a test that uses it neither needs a running Chroma nor hangs.
  */
-async function deadPort(): Promise<number> {
+export async function deadPort(): Promise<number> {
   return new Promise((resolve, reject) => {
     const server = net.createServer();
     server.once("error", reject);

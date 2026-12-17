@@ -2,7 +2,7 @@
 
 One server serves one organisation: the admin is the server's owner. Settings live in two places, with one rule: **`.env` is the machine; the admin panel is everything else.**
 
-1. **`.env`** (or the process environment): the machine the server runs on (port, Chroma address, folders, CPU threads). Set once at install, read at start; a change needs a restart. Every variable is optional.
+1. **`.env`** (or the process environment): the machine the server runs on (port, vector database and its address, folders, CPU threads). Set once at install, read at start; a change needs a restart. Every variable is optional.
 2. **The admin panel** (**Settings**, **Users**, **Embedding services**, **Chat services**, **Use in your app**): everything else. It is stored in the registry (`data/registry.sqlite`) and applies at once, without a restart.
 
 There is no config file. Every setting has a default, so a fresh server runs without any setup; the first start only asks you to create the first admin (see [admin_auth.md](./admin_auth.md)).
@@ -13,23 +13,36 @@ There is no config file. Every setting has a default, so a fresh server runs wit
 | -------- | ------- | ------- |
 | `RAG_PORT` | `3010` | HTTP port of the backend |
 | `RAG_REGISTRY_PATH` | `data/registry.sqlite` | SQLite registry: collections, jobs, users, settings, logs |
+| `RAG_VECTOR_STORE` | `chroma` | The vector database of this server: `chroma` or `pgvector`. One per server; see [The vector database](#the-vector-database) |
 | `RAG_CHROMA_URL` | `http://localhost:8000` | Chroma address (`http://chroma:8000` in Docker, set by `docker-compose.yml`) |
+| `RAG_PGVECTOR_URL` | empty | With `RAG_VECTOR_STORE=pgvector` (and required then): the PostgreSQL connection string, such as `postgres://user:password@localhost:5432/ragstation`. Ignored otherwise |
 | `RAG_EMBEDDING_CACHE_DIR` | `models` | Where the built-in embedding model is downloaded; the reranker model, the [retrieval models](./admin_api_endpoints.md#retrieval-models) added in the panel and OCR language data (`models/ocr`) are stored here too |
 | `RAG_EMBEDDING_BUILTIN_THREADS` | `0` | CPU threads of the built-in model; `0` = automatic |
 | `RAG_SAMPLE_COLLECTION` | `true` | `false` skips the "Sample documents" collection on the very first start |
 | `RAG_SOURCE_FOLDERS_DIR` | empty | Root of the server folders a collection can read instead of uploads (folder sources). Empty = the feature is off. Only admins choose a subfolder, and only inside this root; it is read, never written |
 | `RAG_TRUST_PROXY` | empty | Behind a reverse proxy: which proxies' `X-Forwarded-For` names the client. Empty = off (the address is the one that connects). A number = that many proxies in front (`1`); otherwise a comma-separated list of `loopback`, `linklocal`, `uniquelocal`, addresses or CIDR ranges. `true` and `/0` ranges are refused, and a wrong value stops the server. See [Behind a reverse proxy](#behind-a-reverse-proxy) |
 
-Docker-only variables, read by `docker-compose.yml`: `BACKEND_HOST_PORT` (default `3010`), `CHROMA_HOST_PORT` (default `8000`) and `RAG_SOURCE_FOLDERS_HOST_DIR` (default `./source-folders`, the host folder mounted as the root of the server folders).
+Docker-only variables, read by `docker-compose.yml`: `BACKEND_HOST_PORT` (default `3010`), `CHROMA_HOST_PORT` (default `8000`), `RAG_SOURCE_FOLDERS_HOST_DIR` (default `./source-folders`, the host folder mounted as the root of the server folders) and, for the optional `pgvector` service, `PGVECTOR_PASSWORD` (no default: the service refuses to start without one) and `PGVECTOR_HOST_PORT` (default `5432`, on the loopback only).
 
 An empty variable counts as unset. A relative path is resolved from the folder the server starts in (the project root for the npm scripts).
 
 Where `.env` is read:
 
-- **Docker**: the `.env` next to `docker-compose.yml`. the install steps download it as `.env` (the release asset `env.example`, a copy of [.env.example](../.env.example), which lists the variables; in a clone, copy that file). Fill in what you need and run `docker compose up -d` again. Only `RAG_EMBEDDING_BUILTIN_THREADS`, `RAG_SAMPLE_COLLECTION` and the host ports reach the server this way; `docker-compose.yml` sets `RAG_CHROMA_URL` and `RAG_SOURCE_FOLDERS_DIR` itself, and `RAG_PORT`, `RAG_REGISTRY_PATH`, `RAG_EMBEDDING_CACHE_DIR` and `RAG_SOURCE_FOLDERS_DIR` in `.env` are ignored under Docker. Inside a container, `localhost` is the container itself: use `host.docker.internal` for services running on your computer.
+- **Docker**: the `.env` next to `docker-compose.yml`. the install steps download it as `.env` (the release asset `env.example`, a copy of [.env.example](../.env.example), which lists the variables; in a clone, copy that file). Fill in what you need and run `docker compose up -d` again. Only `RAG_EMBEDDING_BUILTIN_THREADS`, `RAG_SAMPLE_COLLECTION`, `RAG_VECTOR_STORE`, `RAG_PGVECTOR_URL`, `RAG_TRUST_PROXY` and the host ports reach the server this way; `docker-compose.yml` sets `RAG_CHROMA_URL` and `RAG_SOURCE_FOLDERS_DIR` itself, and `RAG_PORT`, `RAG_REGISTRY_PATH`, `RAG_EMBEDDING_CACHE_DIR` and `RAG_SOURCE_FOLDERS_DIR` in `.env` are ignored under Docker. Inside a container, `localhost` is the container itself: use `host.docker.internal` for services running on your computer.
 - **Without Docker**: `npm run dev`, `npm start`, `npm run index` and `npm run admin:reset-password` read a `.env` in the project folder (`--env-file-if-exists=.env`, Node 22.9 or newer). Without a `.env` file the defaults are used.
 
 `RAG_EMBEDDING_BUILTIN_THREADS` sets how many CPU threads the built-in model uses for one inference call (onnxruntime intra-op threads). `0` means automatic (values up to 256 are accepted, a higher one stops the server): half of the available CPUs, at least 1 and at most 8 (6 on a 12-thread machine). In a container the CPU limit counts (cgroup v2 `cpu.max` or cgroup v1 `cpu.cfs_quota_us`/`cpu.cfs_period_us`, so `--cpus 2` gives 1 thread); without a limit, or on Windows and macOS, it is the machine's CPU count. Without a limit onnxruntime uses every core, which competes with the HTTP thread, the document parsing worker and Chroma. A number above 0 is used as given; it is read when the model starts, so a change needs a restart. The effective value is shown as `threads` in `GET /v1/admin/runtime` and as `builtinThreads` in `GET /v1/admin/server-info`. It has no effect on external (`openai-compatible`) embedding services.
+
+### The vector database
+
+A server keeps its vectors in one database, chosen in `.env` with `RAG_VECTOR_STORE`, because it is part of the machine (like the port), not a panel setting:
+
+- **`chroma`** (the default): Chroma at `RAG_CHROMA_URL`. `docker compose up -d` starts it; nothing to set.
+- **`pgvector`**: PostgreSQL with the [pgvector](https://github.com/pgvector/pgvector) extension, at the connection string `RAG_PGVECTOR_URL`. Your own PostgreSQL (version 13 or newer, pgvector 0.5 or newer), or the optional `pgvector` service of `docker-compose.yml`: set `PGVECTOR_PASSWORD` in `.env` before its first start (the service has no default password and refuses to start without one), run `docker compose --profile pgvector up -d`, and set `RAG_PGVECTOR_URL=postgres://ragstation:<PGVECTOR_PASSWORD>@pgvector:5432/ragstation`. The user needs the right to create tables in its schema, and the extension must be installed (`CREATE EXTENSION vector`; the server runs it on the first collection when the user may). Each physical collection is one table, in the first schema of the connection's `search_path` (another schema: add `?options=-c%20search_path%3Dmyschema` to the URL). The connection string carries a password: keep `.env` private. `GET /ready` shows the address without the user, the password and the query.
+
+The search, its scores, the distance threshold, hybrid search, neighbouring passages and re-indexing behave the same on both: every database's distances are converted to one scale ([architecture.md](./architecture.md#vector-store-adapter)).
+
+**Switching a server to the other database.** Nothing is moved or copied between databases. After a change of `RAG_VECTOR_STORE` and a restart, every collection shows `indexState.status: reindex_required` with `changedFields: ["vectorStore"]` (its index records the database it was built in), and searches answer 503 until it is re-indexed; the documents stay in the collection's folder, so a re-index rebuilds it in the new database (a full one: `fullReason: vector_store_changed`). The indexes left in the old database are not deleted; drop them there when you no longer need them.
 
 ### Behind a reverse proxy
 

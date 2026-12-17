@@ -46,12 +46,48 @@ export const MACHINE_ENV = {
   port: "RAG_PORT",
   registryPath: "RAG_REGISTRY_PATH",
   chromaUrl: "RAG_CHROMA_URL",
+  vectorStore: "RAG_VECTOR_STORE",
+  pgvectorUrl: "RAG_PGVECTOR_URL",
   embeddingCacheDir: "RAG_EMBEDDING_CACHE_DIR",
   builtinThreads: "RAG_EMBEDDING_BUILTIN_THREADS",
   sampleCollection: "RAG_SAMPLE_COLLECTION",
   sourceFoldersDir: "RAG_SOURCE_FOLDERS_DIR",
   trustProxy: "RAG_TRUST_PROXY",
 } as const;
+
+/** The vector databases a server can use; one per server, chosen in .env (RAG_VECTOR_STORE). */
+export const VECTOR_STORES = ["chroma", "pgvector"] as const;
+export type VectorStoreType = (typeof VECTOR_STORES)[number];
+
+/**
+ * RAG_VECTOR_STORE and the address of the database it names. Chroma keeps RAG_CHROMA_URL (with its default);
+ * pgvector has no default address, because a connection string names a user and a database of the operator's.
+ */
+function vectorStoreSettings(env: NodeJS.ProcessEnv): { vectorStore: VectorStoreType; pgvectorUrl: string | null } {
+  const value = (envValue(env, MACHINE_ENV.vectorStore) ?? "chroma").toLowerCase();
+  if (!(VECTOR_STORES as readonly string[]).includes(value)) {
+    throw new Error(`Invalid ${MACHINE_ENV.vectorStore}: expected one of ${VECTOR_STORES.join(", ")}, got "${value}".`);
+  }
+  const vectorStore = value as VectorStoreType;
+  if (vectorStore !== "pgvector") return { vectorStore, pgvectorUrl: null };
+  const pgvectorUrl = envValue(env, MACHINE_ENV.pgvectorUrl);
+  if (!pgvectorUrl) {
+    throw new Error(
+      `${MACHINE_ENV.vectorStore}=pgvector needs ${MACHINE_ENV.pgvectorUrl}, a PostgreSQL connection string such as postgres://user:password@localhost:5432/ragstation.`,
+    );
+  }
+  let protocol: string;
+  try {
+    protocol = new URL(pgvectorUrl).protocol;
+  } catch {
+    protocol = "";
+  }
+  if (protocol !== "postgres:" && protocol !== "postgresql:") {
+    // The value is not echoed: a connection string carries a password.
+    throw new Error(`Invalid ${MACHINE_ENV.pgvectorUrl}: expected a connection string such as postgres://user:password@localhost:5432/ragstation.`);
+  }
+  return { vectorStore, pgvectorUrl };
+}
 
 function envValue(env: NodeJS.ProcessEnv, name: string): string | undefined {
   const value = env[name]?.trim();
@@ -158,6 +194,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, cwd = process.c
   if (!z.url().safeParse(chromaUrl).success) {
     throw new Error(`Invalid ${MACHINE_ENV.chromaUrl}: expected a URL such as http://localhost:8000, got "${chromaUrl}".`);
   }
+  const { vectorStore, pgvectorUrl } = vectorStoreSettings(env);
   const defaults = SETTING_DEFAULTS;
   const collectionDefaults = {
     distanceMetric: defaults.distanceMetric,
@@ -176,6 +213,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, cwd = process.c
     port: envInteger(env, MACHINE_ENV.port, 3010, (value) => value > 0 && value < 65536, "a port number"),
     registryPath: path.resolve(cwd, envValue(env, MACHINE_ENV.registryPath) ?? "data/registry.sqlite"),
     chromaUrl,
+    /** The vector database of this server (one per server; RAG_VECTOR_STORE, default chroma). */
+    vectorStore,
+    /** PostgreSQL connection string of the pgvector store (RAG_PGVECTOR_URL); null unless vectorStore is pgvector. */
+    pgvectorUrl,
     embedding: {
       /** Where built-in models are downloaded and cached. */
       cacheDir: path.resolve(cwd, envValue(env, MACHINE_ENV.embeddingCacheDir) ?? "models"),
@@ -278,7 +319,8 @@ export function assertNoRemovedSettings(env: NodeJS.ProcessEnv = process.env, cw
   }
   if (found.length > 0) {
     throw new Error(
-      "These settings moved (.env keeps only the machine settings: port, Chroma address, data and model folders, "
+      "These settings moved (.env keeps only the machine settings: port, the vector database and its address, "
+        + "data and model folders, "
         + `CPU threads, the sample collection):\n${found.join("\n")}`,
     );
   }

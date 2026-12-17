@@ -1,6 +1,6 @@
 import type { CollectionRegistry } from "../collections/types.js";
 import type { ResolvedConfig } from "../config.js";
-import { chromaVectorStoreAdapter } from "../vectorStores/chroma.js";
+import { vectorStoreAdapterFor } from "../vectorStores/index.js";
 import { isCollectionNotFoundError, type VectorStoreAdapter } from "../vectorStores/types.js";
 import { emitOperationalLog, type OperationalLogSink } from "../observability/logger.js";
 import type { KeywordIndex } from "../keywordIndex/index.js";
@@ -38,7 +38,7 @@ export async function cleanupRetiredPhysicalCollections(input: {
   const log = input.log ?? console.log;
   // Named `target` so nothing here shadows the `runtimeConfig` the rest of the function reads.
   const deletePhysicalCollection = input.deletePhysicalCollection ?? ((target) => (
-    (input.vectorStoreAdapter ?? chromaVectorStoreAdapter(target.runtimeConfig)).deleteCollection({ name: target.name })
+    (input.vectorStoreAdapter ?? vectorStoreAdapterFor(target.runtimeConfig)).deleteCollection({ name: target.name })
   ));
 
   // Never throws: a keyword index problem must not block the Chroma cleanup bookkeeping.

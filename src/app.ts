@@ -11,7 +11,7 @@ import { createAdminAuthService, NO_ADMIN_USERS, type AdminAuthService } from ".
 import { isAdminUserStore } from "./admin/users.js";
 import { createAdminRouter } from "./http/adminRouter.js";
 import type { deleteSourceChunks } from "./http/adminRouter.js";
-import { chromaVectorStoreAdapter } from "./vectorStores/chroma.js";
+import { vectorStoreAdapterFor, vectorStoreDisplayUrl } from "./vectorStores/index.js";
 import type { VectorStoreAdapter } from "./vectorStores/types.js";
 import { createRagRouter } from "./http/ragRouter.js";
 import { appVersion } from "./version.js";
@@ -69,7 +69,7 @@ export type AppDependencies = {
   localModels?: LocalModelService;
   /**
    * The vector store adapter (the operations beyond LangChain's `VectorStore`: collection lifecycle, chunk reads,
-   * the search store). Built from `runtimeConfig.chromaUrl` (the Chroma one) when not given; one per app.
+   * the search store). Built from `vectorStoreDisplayUrl(runtimeConfig)` (the Chroma one) when not given; one per app.
    */
   vectorStoreAdapter?: VectorStoreAdapter;
   ragHandlers?: {
@@ -154,7 +154,7 @@ export function createApp(deps: AppDependencies = {}): Express {
   // Admin sign-in is always on: users from the registry (none without one, so every admin route answers 401).
   const adminAuth = deps.adminAuth ?? createAdminAuthService({ users: isAdminUserStore(deps.registry) ? deps.registry : NO_ADMIN_USERS });
   // The one adapter of this app: the health checks use it too, so an injected one is the store they talk to.
-  const vectorStoreAdapter = deps.vectorStoreAdapter ?? chromaVectorStoreAdapter(runtimeConfig);
+  const vectorStoreAdapter = deps.vectorStoreAdapter ?? vectorStoreAdapterFor(runtimeConfig);
   app.locals.dependencies = {
     ...deps,
     runtimeConfig,
@@ -294,7 +294,7 @@ function configureApp(app: Express): void {
   // createApp always sets it.
   const adminAuth = deps.adminAuth!;
   // The app's one vector store adapter (createApp fills it in); the config-built one is only a fallback.
-  const vectorStoreAdapter = deps.vectorStoreAdapter ?? chromaVectorStoreAdapter(runtimeConfig);
+  const vectorStoreAdapter = deps.vectorStoreAdapter ?? vectorStoreAdapterFor(runtimeConfig);
   const adminShellPath = path.join(ADMIN_DIR, "index.html");
   // Which proxies' X-Forwarded-For names the client (RAG_TRUST_PROXY; off by default): audit log and login lockout.
   app.set("trust proxy", runtimeConfig.trustProxy ?? false);
@@ -425,10 +425,10 @@ async function getReadinessPayload(registry: CollectionRegistry | undefined, con
     blocking: true,
     capabilities: ["retrieve", "query", "index"],
     message: vectorStoreReachable
-      ? `The vector store is reachable at ${runtimeConfig.chromaUrl}.`
-      : `The vector store is not reachable at ${runtimeConfig.chromaUrl}. ${vectorStoreHealth.error ?? ""}`.trim(),
+      ? `The vector store is reachable at ${vectorStoreDisplayUrl(runtimeConfig)}.`
+      : `The vector store is not reachable at ${vectorStoreDisplayUrl(runtimeConfig)}. ${vectorStoreHealth.error ?? ""}`.trim(),
     details: {
-      url: runtimeConfig.chromaUrl,
+      url: vectorStoreDisplayUrl(runtimeConfig),
       latencyMs: vectorStoreHealth.latencyMs,
       error: vectorStoreHealth.error,
     },
@@ -532,7 +532,7 @@ async function getReadinessPayload(registry: CollectionRegistry | undefined, con
       chatModel: chatEnabled ? chatTarget.model : null,
       chatServiceId: chatEnabled ? chatTarget.serviceId : null,
       chatSource: chatTarget.source,
-      vectorStoreUrl: runtimeConfig.chromaUrl,
+      vectorStoreUrl: vectorStoreDisplayUrl(runtimeConfig),
       vectorStoreLatencyMs: vectorStoreHealth.latencyMs,
       capabilities: {
         retrieve: {
@@ -555,7 +555,7 @@ async function getReadinessPayload(registry: CollectionRegistry | undefined, con
       dependencies: {
         vectorStore: {
           type: vectorStoreAdapter.type,
-          url: runtimeConfig.chromaUrl,
+          url: vectorStoreDisplayUrl(runtimeConfig),
           ...vectorStoreHealth,
         },
         registry: {

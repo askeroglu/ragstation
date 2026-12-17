@@ -15,7 +15,9 @@ export type ReadinessIssue = {
 export function recommendedActionFor(code: string, runtimeConfig: ResolvedConfig): string | undefined {
   switch (code) {
     case "VECTOR_STORE_UNREACHABLE":
-      return "Start the vector store and check its address (RAG_CHROMA_URL in .env; with Docker it is http://chroma:8000).";
+      return runtimeConfig.vectorStore === "pgvector"
+        ? "Start PostgreSQL with the pgvector extension and check its connection string (RAG_PGVECTOR_URL in .env)."
+        : "Start the vector store and check its address (RAG_CHROMA_URL in .env; with Docker it is http://chroma:8000).";
     case "COLLECTION_MISSING":
     case "COLLECTION_EMPTY":
       return "Run npm run index to create or populate the collection in the vector store before sending RAG queries.";

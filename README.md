@@ -39,6 +39,7 @@ Who it is for:
 - **A detailed audit log.** Every query shows its outcome (time, sources, tokens, answered or not) and the access key and website behind it; refused requests, sign-ins and changes (old and new value, never secrets) are recorded too. Questions and users' addresses are kept only when an admin turns that on.
 - **Fair under load.** Searches go ahead of indexing and share model calls, index jobs queue and take turns, and every request reports where its time went (`timings`, live stages); `GET /v1/admin/runtime` shows what the server is busy with. Details and measured numbers: [docs/concurrency.md](docs/concurrency.md).
 - **Settings in the panel, applied at once.** Limits, upload size, chunking defaults and answer parameters change without a restart; only the machine settings (port, folders) are in `.env`.
+- **Chroma or PostgreSQL for the vectors.** Chroma by default; set a few lines in `.env` (`RAG_VECTOR_STORE` and `RAG_PGVECTOR_URL`, plus `PGVECTOR_PASSWORD` for the optional one) to keep the vectors in PostgreSQL with pgvector instead (your own database, or the optional one in `docker-compose.yml`). Search works the same on both ([configuration](docs/configuration.md#the-vector-database)).
 - **Your data stays with you.** Self-hosted: with the built-in embedding model and a local chat model (for example Ollama), documents and questions never leave your machine.
 - **One command to run.** `docker compose up -d` starts RAGStation and Chroma (amd64 and arm64), and a sample collection covering every file format readable with the default settings (an image needs OCR on, which is off by default) is ready to search on the first start. The few machine settings (ports, the shared folder) come as a ready `.env` file, every value optional.
 - **A documented API.** REST with an OpenAPI description, step-by-step HTTP examples and a guide for building apps with AI coding agents ([docs/](docs/README.md)).
@@ -382,7 +383,7 @@ Sign-in is always on: the admin panel and the `/v1/admin` API need a user. One s
 - **Users:** admins add users under **Users** (roles `viewer` < `operator` < `admin`; usernames are lower case letters, digits, `.`, `-`, `_`; passwords 12 to 256 characters), change roles, set a new password or remove a user. Everyone changes their own password with **Change password**. The last admin can be neither demoted nor removed.
 - **Lost password:** run `npm run admin:reset-password -- <username>` where the server's data folder is (Docker: `docker compose exec backend node dist/admin/resetPassword.js <username>`). It prints a new random password once and signs that user out.
 - **Sessions:** a session lasts 8 hours and is checked against the user on every request (a removed user or a changed password is signed out at once). The session secret is random per process, so a restart signs everyone out. After 10 failed sign-ins for the same client and username, that pair waits 15 minutes (`429 RATE_LIMIT_EXCEEDED`). Behind HTTPS, the session cookie should be marked Secure: with Docker, add `NODE_ENV: production` under `backend:` → `environment:` in `docker-compose.yml` (a `.env` value does not reach the server for this); without Docker, set `NODE_ENV=production` in the server's environment.
-- **Settings:** everything that is not about the machine (public address, whether the public API needs an access key, queue and rate limits, upload size, defaults of new collections, answer parameters, retention) is under **Settings** in the panel; admins change it, everyone signed in reads it, and a change applies at once without a restart. Only the machine (port, Chroma address, folders, CPU threads) is in `.env`. See [docs/configuration.md](docs/configuration.md).
+- **Settings:** everything that is not about the machine (public address, whether the public API needs an access key, queue and rate limits, upload size, defaults of new collections, answer parameters, retention) is under **Settings** in the panel; admins change it, everyone signed in reads it, and a change applies at once without a restart. Only the machine (port, the vector database and its address, folders, CPU threads) is in `.env`. See [docs/configuration.md](docs/configuration.md).
 
 The public `/v1/rag` API is protected by collection access keys, and needs one by default ([Level 3](#put-a-collection-into-an-app-or-a-website)). Details of login, sessions and action tokens: [docs/admin_auth.md](docs/admin_auth.md).
 
@@ -392,11 +393,11 @@ The public `/v1/rag` API is protected by collection access keys, and needs one b
 
 ```text
 Indexing (per collection, in the background)
-  uploaded files ──► load files ──► split into chunks ──► embed each chunk ──► store in Chroma
+  uploaded files ──► load files ──► split into chunks ──► embed each chunk ──► store in the vector store
   src/ingestion/pipeline.ts    src/indexing/buildPhysicalCollection.ts    src/embeddings/
 
 Retrieval (per question)
-  question ──► embed ──► nearest chunks in Chroma ──► drop those above the distance threshold ──► sources
+  question ──► embed ──► nearest chunks in the vector store ──► drop those above the distance threshold ──► sources
   src/rag.ts
 
 Answer generation (optional)
@@ -404,7 +405,7 @@ Answer generation (optional)
   src/rag.ts, src/chat.ts
 ```
 
-- Each re-index builds a new Chroma collection and switches to it only when it succeeds (blue/green), so searches never see a half-built index: [src/indexing/](src/indexing/).
+- Each re-index builds a new physical collection in the vector store and switches to it only when it succeeds (blue/green), so searches never see a half-built index: [src/indexing/](src/indexing/).
 - Re-indexing is incremental: unchanged files (same path and SHA-256) are copied from the active index, and only changed and new files are embedded.
 - One embedding scheduler per model or service: searches go first and are merged into one call, index jobs take turns, and at most *Index jobs at once* (Settings > Load, default 2) jobs run at once. Document parsing and the built-in model run in worker threads, off the thread that answers HTTP requests: [src/embeddings/scheduler.ts](src/embeddings/scheduler.ts), [docs/concurrency.md](docs/concurrency.md).
 - Collections, jobs and logs live in a small SQLite registry with hand-written queries: [src/collections/sqliteRegistry.ts](src/collections/sqliteRegistry.ts).
@@ -427,9 +428,9 @@ The first time, open `http://localhost:3010/admin`; the console prints the setup
 
 - On Windows PowerShell, use `npm.cmd` instead of `npm` (it avoids PowerShell's script-execution policy).
 - On Linux x64, `npm install` also downloads CUDA libraries for the ONNX runtime (several hundred MB) that the CPU-only built-in model does not need; skip them with `ONNXRUNTIME_NODE_INSTALL=skip npm install`.
-- There is no config file. If you need machine settings (another port, Chroma address, folders, CPU threads), copy `.env.example` to `.env` in the project folder: `npm run dev`, `npm start`, `npm run index` and `npm run admin:reset-password` read it (Node 22.9 or newer). Everything else is set in the admin panel; every setting has a default. Keep private test documents in `data/local/` (ignored by git) and upload them to a collection; no collection reads any folder but its own, except a subfolder of `RAG_SOURCE_FOLDERS_DIR` (for example `./source-folders`) that an admin chose.
+- There is no config file. If you need machine settings (another port, the vector database and its address, folders, CPU threads), copy `.env.example` to `.env` in the project folder: `npm run dev`, `npm start`, `npm run index` and `npm run admin:reset-password` read it (Node 22.9 or newer). Everything else is set in the admin panel; every setting has a default. Keep private test documents in `data/local/` (ignored by git) and upload them to a collection; no collection reads any folder but its own, except a subfolder of `RAG_SOURCE_FOLDERS_DIR` (for example `./source-folders`) that an admin chose.
 - `npm run dev` starts the backend in watch mode and prints the links. Don't run it together with the Docker backend: both use port 3010 and `data/registry.sqlite`.
-- Tests: `npm test` (unit + acceptance), `npm run test:integration` (needs Chroma), `npm run typecheck`. CI runs on pull requests, pushes to `main` and `v*` tags: type checks (source and tests), the build, `npm test`, the admin CSS check and the integration tests against Chroma; pull requests also build the Docker image. A pull request can be merged only when the check `ci-ok` is green.
+- Tests: `npm test` (unit + acceptance), `npm run test:integration` (needs Chroma), `npm run typecheck`. CI runs on pull requests, pushes to `main` and `v*` tags: type checks (source and tests), the build, `npm test`, the admin CSS check and the integration tests against Chroma and against pgvector; pull requests also build the Docker image. A pull request can be merged only when the check `ci-ok` is green.
 
 The two places for settings (`.env` for the machine, the admin panel for the rest) are described in [docs/configuration.md](docs/configuration.md).
 
@@ -452,7 +453,7 @@ The two places for settings (`.env` for the machine, the admin panel for the res
 | `/query` returns `503 CHAT_NOT_CONFIGURED`, or the Query button is disabled                                                                         | No chat model is chosen (the default), or the chosen chat service no longer exists                                                             | Use `/retrieve`, or choose one under **Chat services** (see [Level 4](#level-4--get-written-answers-optional))                                                                                                                                            |
 | `/query` returns `503 CHAT_PROVIDER_UNREACHABLE`                                                                                                    | The chat API is down or its URL is wrong                                                                                                       | Start it; the URL must end in `/v1` (Ollama: `http://localhost:11434/v1`, from Docker `http://host.docker.internal:11434/v1`)                                                                                                                              |
 | `/query` returns `502 CHAT_PROVIDER_ERROR`                                                                                                          | The chat API rejected the request: `details.upstreamStatus` 401/403 = wrong key, 404 = unknown model, 429 = provider rate limit              | Fix the chat service's key (Chat services → Edit) or the model                                                                                                                                                      |
-| `/retrieve` or `/query` returns `503 MODEL_BACKPRESSURE` | The embedding model or chat service is busy (for example a large index job on the same model) and the request waited longer than the queue wait setting, or Chroma is not running (that one has no `Retry-After` and no `details`) | Retry after the `Retry-After` seconds, or start Chroma (`docker compose up -d chroma`) when there is none; `GET /v1/admin/runtime` (or **System health** in the panel, whose **What this means** box names the bottleneck) shows what the server is busy with. For steady load, use an external embedding service or raise the limits under Settings > Load ([docs/configuration.md](docs/configuration.md)) |
+| `/retrieve` or `/query` returns `503 MODEL_BACKPRESSURE` | The embedding model or chat service is busy (for example a large index job on the same model) and the request waited longer than the queue wait setting, or the vector database is not running (that one has no `Retry-After` and no `details`) | Retry after the `Retry-After` seconds, or start the vector database when there is none (Chroma, the default: `docker compose up -d chroma`; pgvector: `docker compose --profile pgvector up -d pgvector`, with `RAG_PGVECTOR_URL` pointing at it); `GET /v1/admin/runtime` (or **System health** in the panel, whose **What this means** box names the bottleneck) shows what the server is busy with. For steady load, use an external embedding service or raise the limits under Settings > Load ([docs/configuration.md](docs/configuration.md)) |
 | `401 ACCESS_KEY_REQUIRED` on `/v1/rag` | The public API needs an access key (the default) and the request has none | Create a key in the collection's **Use in your app** tab and send `Authorization: Bearer rsk_...` |
 | `401 ACCESS_KEY_INVALID` on `/v1/rag` | The key was deleted or mistyped, or the header is not `Bearer <key>` | Check the key in the collection's **Use in your app** tab, create a new one if needed, and update the app |
 | The chat widget or a web page gets `403 ACCESS_KEY_ORIGIN_NOT_ALLOWED` | The key does not list the website the page is served from | Add the site's address (for example `https://www.example.com`) to the key's websites under the collection's **Use in your app** tab |
@@ -460,7 +461,7 @@ The two places for settings (`.env` for the machine, the admin panel for the res
 | The server stops at start with "These settings moved" | An old `config/rag.config.yaml` or a removed `RAG_*` variable is still there | Follow the list it prints (each line says where the setting is now), remove the variable or file, start again |
 | The server stops at start with "RAGStation cannot write its SQLite file" (Docker restarts it and it comes up again) | Its database (`data/registry.sqlite` or `data/keyword-index.sqlite`) or the folder holding it cannot be written; right after the first `docker compose up -d`, Docker Desktop's access to the folder may not be in place yet | Accept any file-access prompt from Docker Desktop and restart (`docker compose restart backend`); check the folder is a writable local mount, not a read-only or network one ([docs/operations.md](docs/operations.md#documents-on-disk)) |
 
-`GET http://localhost:3010/ready?details=true` reports the vector store (Chroma), registry and chat model status with blockers and recommended actions, but only with an admin session while **Public API needs an access key** (Settings > Apps & websites, on by default) is on; otherwise it returns only `status`, `ready` and a message. **System health** in the panel shows the full report.
+`GET http://localhost:3010/ready?details=true` reports the vector store (Chroma by default), registry and chat model status with blockers and recommended actions, but only with an admin session while **Public API needs an access key** (Settings > Apps & websites, on by default) is on; otherwise it returns only `status`, `ready` and a message. **System health** in the panel shows the full report.
 
 ## Reference
 
@@ -472,7 +473,7 @@ The two places for settings (`.env` for the machine, the admin panel for the res
 - [docs/README.md](docs/README.md) — index of all docs: public and admin API, HTTP workflows, OpenAPI, architecture.
 - [docs/roadmap.md](docs/roadmap.md) — planned features; [CHANGELOG.md](CHANGELOG.md) — release notes.
 - [RELEASING.md](RELEASING.md) — how a new version is released (for maintainers).
-- Stack: Node.js, TypeScript, Express 5, LangChain, Chroma, SQLite (`better-sqlite3`), transformers.js (built-in embeddings).
+- Stack: Node.js, TypeScript, Express 5, LangChain, Chroma (or PostgreSQL with pgvector), SQLite (`better-sqlite3`), transformers.js (built-in embeddings).
 
 ## Contributing
 

@@ -14,6 +14,7 @@ const INDEX_SNAPSHOT_FIELDS = [
   "ocr",
   "ocrLanguages",
   "sourceFolder",
+  "vectorStore",
 ] as const satisfies Array<keyof CollectionIndexSnapshot>;
 
 /**
@@ -33,6 +34,7 @@ export function buildCollectionIndexSnapshot(collection: Pick<
   sourceFolder?: string | null;
   ocr?: boolean;
   ocrLanguages?: readonly string[] | null;
+  vectorStore?: string;
 }): CollectionIndexSnapshot {
   const ocr = collection.ocr === true;
   return {
@@ -47,8 +49,12 @@ export function buildCollectionIndexSnapshot(collection: Pick<
     ocr,
     ocrLanguages: ocr ? normalizeOcrLanguages(collection.ocrLanguages) : null,
     sourceFolder: collection.sourceFolder ?? null,
+    vectorStore: collection.vectorStore ?? DEFAULT_VECTOR_STORE,
   };
 }
+
+/** The database of a snapshot that names none: every index built before snapshots recorded it was in Chroma. */
+const DEFAULT_VECTOR_STORE = "chroma";
 
 export function parseCollectionIndexSnapshot(input: unknown): CollectionIndexSnapshot | null {
   if (!input || typeof input !== "object" || Array.isArray(input)) return null;
@@ -100,6 +106,8 @@ export function parseCollectionIndexSnapshot(input: unknown): CollectionIndexSna
     ocrLanguages: ocr ? parsedLanguages : null,
     // Snapshots from before folder collections have none: uploaded documents.
     sourceFolder: typeof value.sourceFolder === "string" && value.sourceFolder ? value.sourceFolder : null,
+    // Snapshots from before it was recorded: Chroma, the only database there was.
+    vectorStore: typeof value.vectorStore === "string" && value.vectorStore ? value.vectorStore : DEFAULT_VECTOR_STORE,
     // Only indexes built since incremental re-index carry it (older ones are rebuilt fully once).
     ...(typeof value.formatVersion === "number" ? { formatVersion: value.formatVersion } : {}),
     ...(typeof value.formatFingerprint === "string" ? { formatFingerprint: value.formatFingerprint } : {}),
@@ -113,7 +121,7 @@ export function buildCollectionIndexState(
   collection: Pick<
     RagCollection,
     "distanceMetric" | "chunkSize" | "chunkOverlap" | "embeddingProvider" | "embeddingModel" | "activePhysicalCollection"
-  > & { documentsChanged?: boolean; embeddingServiceId?: string | null; sourceFolder?: string | null; ocr?: boolean; ocrLanguages?: readonly string[] | null },
+  > & { documentsChanged?: boolean; embeddingServiceId?: string | null; sourceFolder?: string | null; ocr?: boolean; ocrLanguages?: readonly string[] | null; vectorStore?: string },
   activeSnapshot: CollectionIndexSnapshot | null,
   currentFormatVersion: number = INDEX_FORMAT_VERSION,
 ): CollectionIndexState {
@@ -165,13 +173,17 @@ export function buildCollectionIndexState(
   return state("reindex_required", reasons, changedFields, REASON_NOTES[reasons[0]]);
 }
 
-/** Snapshots from before a field existed carry its meaning of that time: OCR off, uploads for sourceFolder. */
+/**
+ * Snapshots from before a field existed carry its meaning of that time: OCR off, uploads for sourceFolder, and
+ * Chroma for vectorStore (the only database there was).
+ */
 function snapshotFieldValue(snapshot: CollectionIndexSnapshot, field: keyof CollectionIndexSnapshot): unknown {
   if (field === "ocr") return snapshot.ocr === true;
   if (field === "ocrLanguages") {
     if (snapshot.ocr !== true) return null;
     return snapshot.ocrLanguages ?? [...DEFAULT_OCR_LANGUAGES];
   }
+  if (field === "vectorStore") return snapshot.vectorStore ?? DEFAULT_VECTOR_STORE;
   return snapshot[field] ?? null;
 }
 
