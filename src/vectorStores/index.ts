@@ -2,6 +2,7 @@ import type { ResolvedConfig } from "../config.js";
 import { chromaVectorStoreAdapter, createChromaVectorStoreAdapter } from "./chroma.js";
 import { createPgvectorVectorStoreAdapter } from "./pgvector.js";
 import { createQdrantVectorStoreAdapter } from "./qdrant.js";
+import { createWeaviateVectorStoreAdapter } from "./weaviate.js";
 import type { VectorStoreAdapter } from "./types.js";
 
 /**
@@ -31,6 +32,8 @@ export function createVectorStoreAdapter(runtimeConfig: ResolvedConfig): VectorS
       return createPgvectorVectorStoreAdapter(runtimeConfig);
     case "qdrant":
       return createQdrantVectorStoreAdapter(runtimeConfig);
+    case "weaviate":
+      return createWeaviateVectorStoreAdapter(runtimeConfig);
     case "chroma":
       return createChromaVectorStoreAdapter(runtimeConfig);
   }
@@ -42,6 +45,7 @@ export function createVectorStoreAdapter(runtimeConfig: ResolvedConfig): VectorS
  */
 export function vectorStoreDisplayUrl(runtimeConfig: ResolvedConfig): string {
   if (runtimeConfig.vectorStore === "qdrant" && runtimeConfig.qdrantUrl) return withoutCredentials(runtimeConfig.qdrantUrl);
+  if (runtimeConfig.vectorStore === "weaviate" && runtimeConfig.weaviateUrl) return withoutCredentials(runtimeConfig.weaviateUrl);
   if (runtimeConfig.vectorStore !== "pgvector" || !runtimeConfig.pgvectorUrl) return runtimeConfig.chromaUrl;
   try {
     const url = new URL(runtimeConfig.pgvectorUrl);
@@ -50,7 +54,6 @@ export function vectorStoreDisplayUrl(runtimeConfig: ResolvedConfig): string {
     return "postgres://";
   }
 }
-
 
 /** An HTTP address without a user, a password or a query (they may carry credentials). */
 function withoutCredentials(address: string): string {

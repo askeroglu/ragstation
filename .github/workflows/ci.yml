@@ -108,6 +108,11 @@ jobs:
             env: |
               RAG_QDRANT_URL=http://localhost:6333
               RAG_TEST_QDRANT_URL=http://localhost:6333
+          - store: weaviate
+            ready: curl -sf http://localhost:8080/v1/.well-known/ready
+            env: |
+              RAG_WEAVIATE_URL=http://localhost:8080
+              RAG_TEST_WEAVIATE_URL=http://localhost:8080
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

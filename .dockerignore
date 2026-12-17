@@ -8,6 +8,7 @@ dist
 chroma_data
 pgvector_data
 qdrant_data
+weaviate_data
 # Documents and the registry stay outside the image; only the English sample documents are shipped.
 data/*
 !data/sample

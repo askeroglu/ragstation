@@ -6,7 +6,7 @@ import { QdrantVectorStore } from "@langchain/qdrant";
 import { QdrantClient, type Schemas } from "@qdrant/js-client-rest";
 import type { DistanceMetric, ResolvedConfig } from "../config.js";
 import { withTimeoutAndAbort } from "../observability/timeout.js";
-import { toSearchedMetadata, toStoredMetadata } from "./storedMetadata.js";
+import { chunkUuid, toSearchedMetadata, toStoredMetadata } from "./storedMetadata.js";
 import {
   CHUNK_DISTANCE_KEY,
   CollectionNotFoundError,
@@ -50,8 +50,6 @@ const MAX_COLLECTION_NAME = 255;
 const CHUNK_ID_KEY = "__chunkId";
 /** Points read per scroll page while listing an index. */
 const INDEX_READ_PAGE_SIZE = 1000;
-/** The namespace of the UUIDv5 point ids (a fixed, random UUID: the ids only need to be stable). */
-const POINT_ID_NAMESPACE = Buffer.from("8e0f6a3c5b2d4f1e9a7c3b5d1e2f4a6b", "hex");
 
 const DISTANCES: Record<DistanceMetric, Schemas["Distance"]> = { l2: "Euclid", cosine: "Cosine", ip: "Dot" };
 
@@ -67,14 +65,8 @@ export function qdrantCollectionName(name: string): string {
   return `${name.slice(0, MAX_COLLECTION_NAME - hash.length - 1)}_${hash}`;
 }
 
-/** The point id of a chunk id: its UUIDv5 (RFC 9562) in a namespace of our own. */
-export function pointId(chunkId: string): string {
-  const bytes = createHash("sha1").update(POINT_ID_NAMESPACE).update(chunkId, "utf8").digest().subarray(0, 16);
-  bytes[6] = (bytes[6]! & 0x0f) | 0x50;
-  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
-  const hex = bytes.toString("hex");
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
-}
+/** The point id of a chunk id (`chunkUuid`, shared with the Weaviate adapter). */
+export const pointId = chunkUuid;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);

@@ -5,6 +5,23 @@
  * adapter keeps its own copy of these rules next to the wire format it pins; the other adapters use these.
  */
 
+import { createHash } from "node:crypto";
+
+/** The namespace of the UUIDv5 chunk ids (a fixed, random UUID: the ids only need to be stable). */
+const CHUNK_UUID_NAMESPACE = Buffer.from("8e0f6a3c5b2d4f1e9a7c3b5d1e2f4a6b", "hex");
+
+/**
+ * The UUID a database that takes only UUIDs (Qdrant, Weaviate) stores a chunk under: the UUIDv5 (RFC 9562) of its id
+ * (`documentId:chunkIndex`) in a namespace of our own. The chunk id itself is kept next to it, in the stored metadata.
+ */
+export function chunkUuid(chunkId: string): string {
+  const bytes = createHash("sha1").update(CHUNK_UUID_NAMESPACE).update(chunkId, "utf8").digest().subarray(0, 16);
+  bytes[6] = (bytes[6]! & 0x0f) | 0x50;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = bytes.toString("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }

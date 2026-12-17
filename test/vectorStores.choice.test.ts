@@ -22,6 +22,10 @@ describe("vectorStores: choosing the database", () => {
     await adapter.close?.();
 
     assert.equal(vectorStoreAdapterFor(loadConfig({ RAG_VECTOR_STORE: "qdrant", RAG_QDRANT_URL: "http://qdrant:6333" })).type, "qdrant");
+    const weaviate = vectorStoreAdapterFor(loadConfig({ RAG_VECTOR_STORE: "weaviate", RAG_WEAVIATE_URL: "http://weaviate:8080" }));
+    assert.equal(weaviate.type, "weaviate");
+    assert.equal(typeof weaviate.close, "function", "an adapter with a client closes it");
+    await weaviate.close?.();
 
     // A process that owns its adapter (npm run index) gets its own, not the shared one.
     const own = createVectorStoreAdapter(pgvector);
@@ -37,6 +41,10 @@ describe("vectorStores: choosing the database", () => {
     assert.equal(
       vectorStoreDisplayUrl(loadConfig({ RAG_VECTOR_STORE: "qdrant", RAG_QDRANT_URL: "https://user:secret@qdrant.internal/api/?key=x" })),
       "https://qdrant.internal/api",
+    );
+    assert.equal(
+      vectorStoreDisplayUrl(loadConfig({ RAG_VECTOR_STORE: "weaviate", RAG_WEAVIATE_URL: "https://user:secret@weaviate.internal:8443/?key=x" })),
+      "https://weaviate.internal:8443",
     );
   });
 
