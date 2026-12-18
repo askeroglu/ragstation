@@ -430,6 +430,86 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ApiErrorResponse"
+  /v1/rag/mcp:
+    post:
+      tags: [Public RAG]
+      security:
+        - BearerAccessKey: []
+      operationId: mcpServer
+      summary: The MCP server - search the access key's collection from an AI assistant
+      description: >-
+        A Model Context Protocol server (Streamable HTTP, without sessions) for AI assistants such as Claude Code,
+        Cursor and VS Code. It serves the 2026-07-28 revision (requests carry the MCP-Protocol-Version, Mcp-Method
+        and Mcp-Name headers and an envelope in `_meta`) and the earlier revisions that open with `initialize`.
+        Every answer is a Server-Sent Events stream of one JSON-RPC message, sent with keep-alive comments while
+        a search runs; a notification gets 202. Two read-only tools: `ragstation_search` (the passages that match
+        a question, the same search as /retrieve with the collection's own settings, at most 20,000 characters
+        of passage text) and `ragstation_list_collections` (the key's collection: what it holds and whether it
+        can be searched). A collection access key is required: no admin session, no header-only request. One
+        message per request: a JSON-RPC batch is refused (400, -32600). Every request counts against the key's
+        rate limit; each search writes one audit row (operation `retrieve`, details.transport `mcp`). Errors
+        before the protocol (key, origin, rate limit, body) are ApiErrorResponse bodies; protocol errors are
+        JSON-RPC errors, and a failed search is a tool result with `isError` true whose text starts with the
+        error code and says whether to try again, never the error's own message. GET and DELETE are answered
+        405 (Allow POST). The protocol: https://modelcontextprotocol.io/specification.
+      parameters:
+        - $ref: "#/components/parameters/XRequestId"
+        - name: MCP-Protocol-Version
+          in: header
+          required: false
+          schema:
+            type: string
+          description: The protocol revision of the request (2026-07-28 or an earlier one).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: A JSON-RPC 2.0 request or notification of the Model Context Protocol.
+              required: [jsonrpc, method]
+              properties:
+                jsonrpc:
+                  type: string
+                  enum: ["2.0"]
+                id:
+                  oneOf:
+                    - type: string
+                    - type: integer
+                method:
+                  type: string
+                params:
+                  type: object
+                  additionalProperties: true
+      responses:
+        "200":
+          description: A Server-Sent Events stream with one JSON-RPC response (keep-alive comments before it)
+          headers:
+            X-RateLimit-Limit:
+              $ref: "#/components/headers/XRateLimitLimit"
+            X-RateLimit-Remaining:
+              $ref: "#/components/headers/XRateLimitRemaining"
+            X-RateLimit-Reset:
+              $ref: "#/components/headers/XRateLimitReset"
+          content:
+            text/event-stream:
+              schema:
+                type: string
+                description: "Comments (: keepalive) while the request runs, then event: message with one JSON-RPC response."
+        "202":
+          description: A notification was accepted (no body)
+        "400":
+          description: An invalid JSON body (ApiErrorResponse), a JSON-RPC batch, or a JSON-RPC error for a request the protocol refuses
+        "401":
+          $ref: "#/components/responses/ApiError"
+        "403":
+          $ref: "#/components/responses/ApiError"
+        "405":
+          description: Only POST is served (Allow POST)
+        "415":
+          description: The body is not application/json
+        "429":
+          $ref: "#/components/responses/ApiError"
   /v1/admin/auth/login:
     post:
       tags: [Admin Auth]
@@ -2903,7 +2983,7 @@ components:
       scheme: bearer
       description: >-
         A collection access key (rsk_...). It decides the tenant and allows only its collection; required for pages
-        of other websites (CORS) and, while the Settings value requireAccessKey is on (the default), for every /v1/rag request without an admin session.
+        of other websites (CORS), always for the MCP server (/v1/rag/mcp), and, while the Settings value requireAccessKey is on (the default), for every other /v1/rag request without an admin session.
   schemas:
     ApiErrorResponse:
       type: object

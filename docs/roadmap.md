@@ -24,10 +24,6 @@ An item here says what we want, not how it will be built. Before you write code 
 
 - **JSON and JSON Lines.** One record per document, with a mapping that says which field is the text, which is the id and which become metadata. Today a collection reads the formats in [README, Level 2](../README.md#level-2--search-your-own-documents).
 
-### Apps and assistants
-
-- **MCP server.** Use your collections from AI assistants such as Claude Desktop, Claude Code and Cursor: list collections and search them as MCP tools, signed in with a collection access key.
-
 ## Later
 
 ### Documents
@@ -64,7 +60,7 @@ Some things are left out on purpose:
 - **A chat model inside RAGStation** (in-process inference of a language model: bundled with the server, or run in it the way the embedding model runs). Answer generation stays an outside service: the admin adds any OpenAI-compatible chat API in the panel ([architecture.md](./architecture.md#54-generation-layer)). The reasons: RAGStation is a local RAG server that is easy to install and run, and it runs in Docker on a CPU and modest RAM (`docker compose up -d` and nothing else); a model that writes text would change those hardware needs completely and give a different result on every machine, add dependencies and maintenance, and bring little in practice, because organisations already run their own LLM service and good local servers exist (Ollama, vLLM, oMLX and others) that speak the same OpenAI-compatible API RAGStation already calls. What *does* run inside the server is what retrieval needs and needs no service afterwards — the embedding model, the reranker, the models added under [Retrieval models](./admin_api_endpoints.md#retrieval-models) and OCR ([README, Features](../README.md#features)). A request for in-process inference is [#58](https://github.com/kmkarakaya/ragstation/issues/58).
 - **Conversation history in `/query`.** Each question is answered on its own; RAGStation keeps no conversations. An app that needs follow-up questions keeps the conversation itself and calls `/retrieve` with its own chat model.
 - **A system prompt chosen per request.** The character of a collection's chatbot is set by its admin (collection prompt, tenant default), never by a caller, so an access-key client cannot change what the model is told.
-- **GraphRAG and agent loops inside the server.** Each question would take several LLM calls, and the server stays retrieval first. An app or an AI assistant that wants an agent loop runs it itself over `/retrieve` (and, once it ships, the MCP server).
+- **GraphRAG and agent loops inside the server.** Each question would take several LLM calls, and the server stays retrieval first. An app or an AI assistant that wants an agent loop runs it itself over `/retrieve` or the [MCP server](./user_api_endpoints.md#mcp-server-post-v1ragmcp).
 - **Several organisations on one server.** One server is one organisation, and its admin is the server's owner. Run one server per organisation.
 - **Single sign-on, two-factor sign-in and password reset by e-mail.** Not for now. A lost password is reset on the server with `npm run admin:reset-password`.
 - **Installing databases or models from the admin panel.** The panel never touches the machine: no setup page that installs services, and no container with access to the Docker socket, which is close to administrator rights on the host. `docker compose up -d` always starts with a working database and the sample collection ([design principles](../CONTRIBUTING.md#design-principles)).

@@ -71,6 +71,12 @@ function allowOrigin(res: Response, origin: string): void {
  * - Without a key: with "Public API needs an access key" (Settings) only an admin session is accepted (the panel's Playground);
  *   otherwise the x-tenant-id header is used, as before.
  */
+/** The MCP server's path inside /v1/rag; it takes only access keys. */
+const MCP_PATH = /^\/mcp\/?$/;
+
+export const MCP_ACCESS_KEY_REQUIRED_MESSAGE = "The MCP server needs a collection access key: send it as \"Authorization: Bearer rsk_...\". "
+  + "Admins create keys in the admin panel (the collection's Use in your app page).";
+
 export function createRagAccessMiddleware(deps: {
   registry?: CollectionRegistry;
   runtimeConfig: ResolvedConfig;
@@ -215,6 +221,12 @@ export function createRagAccessMiddleware(deps: {
         throw new HttpError(403, "ACCESS_KEY_REQUIRED",
           `Pages of other websites (${origin}) need a collection access key: send 'Authorization: Bearer <access key>'.`,
           { origin });
+      }
+
+      // The MCP server searches the key's collection: without a key it has nothing to search, whatever
+      // requireAccessKey says, and an admin session does not stand in for one.
+      if (MCP_PATH.test(req.path)) {
+        throw new HttpError(401, "ACCESS_KEY_REQUIRED", MCP_ACCESS_KEY_REQUIRED_MESSAGE);
       }
 
       if (deps.runtimeConfig.requireAccessKey) {

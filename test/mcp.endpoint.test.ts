@@ -1,0 +1,556 @@
+import assert from "node:assert/strict";
+import type { Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { afterEach, describe, it } from "node:test";
+import { createApp } from "../src/app.js";
+import { createSqliteCollectionRegistry, type SqliteRegistry } from "../src/collections/sqliteRegistry.js";
+import type { RagCollection } from "../src/collections/types.js";
+import { config, type ResolvedConfig } from "../src/config.js";
+import { DEFAULT_BUILTIN_EMBEDDING_MODEL } from "../src/embeddings/models.js";
+import type { RequestContext } from "../src/http/requestContext.js";
+import type { IndexJobRunner } from "../src/indexing/jobRunner.js";
+import { MCP_TOOL_NAMES, serverInstructions } from "../src/mcp/server.js";
+import type { OperationalLogEvent } from "../src/observability/logger.js";
+import type { RetrievalResult, retrieveSources } from "../src/rag.js";
+import { RagQueryError } from "../src/rag.js";
+import { appVersion } from "../src/version.js";
+import { fakeVectorStoreAdapter } from "./helpers/fakeVectorStore.js";
+import { openTestAdminAuth } from "./helpers/testAdminAuth.js";
+import { waitFor } from "./helpers/waitFor.js";
+
+/**
+ * POST /v1/rag/mcp through the whole app: the access layer, the rate limiter and the request log in front, the MCP
+ * protocol (the 2026-07-28 revision and the earlier ones that open with `initialize`) and the two tools behind.
+ */
+
+const stubJobRunner = { start: () => {}, abort: async () => {}, drain: async () => {}, shutdown: async () => {} } as unknown as IndexJobRunner;
+const tenantA: RequestContext = { tenantId: "tenant-a", userId: "admin", requestId: "r" };
+const tenantB: RequestContext = { tenantId: "tenant-b", userId: "admin", requestId: "r" };
+const MODERN = "2026-07-28";
+const LEGACY = "2025-11-25";
+const SEARCH = MCP_TOOL_NAMES.search;
+const LIST = MCP_TOOL_NAMES.list;
+
+const builtinCollection = (displayName: string, description?: string) => ({
+  displayName,
+  ...(description ? { description } : {}),
+  embeddingProvider: "builtin" as const,
+  embeddingModel: DEFAULT_BUILTIN_EMBEDDING_MODEL,
+  distanceMetric: "l2" as const,
+  chunkSize: 500,
+  chunkOverlap: 100,
+  retrievalK: 5,
+  retrievalDistanceThreshold: 1,
+});
+
+type RetrieveOptions = Parameters<typeof retrieveSources>[1];
+
+/** Two passages of an upload collection, with source paths as /retrieve shows them. */
+const found = (collectionId: string): RetrievalResult => ({
+  distanceScoreThreshold: 1,
+  thresholdLeftOut: 1,
+  sources: [
+    { content: "Employees get 30 days of leave.", sourcePath: `data/collections/${collectionId}/handbook.pdf`, pageNumber: 3, chunkIndex: 4, distanceScore: 0.21234567 },
+    { content: "Leave is planned with the team lead.", sourcePath: `data/collections/${collectionId}/policies/leave.md`, section: "Planning", chunkIndex: 1, distanceScore: 0.4 },
+  ],
+});
+
+describe("the MCP endpoint", () => {
+  let server: Server | undefined;
+  let registry: SqliteRegistry | undefined;
+  let baseUrl = "";
+  let logs: OperationalLogEvent[] = [];
+  let searches: Array<{ question: string; options: RetrieveOptions }> = [];
+  let retrieveOverride: ((options: RetrieveOptions) => Promise<RetrievalResult>) | undefined;
+
+  afterEach(async () => {
+    if (server) {
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server!.close(() => resolve()));
+      server = undefined;
+    }
+    registry?.close?.();
+    registry = undefined;
+    logs = [];
+    searches = [];
+    retrieveOverride = undefined;
+  });
+
+  async function start(overrides: Partial<ResolvedConfig> = {}, store = fakeVectorStoreAdapter({ count: 3 })) {
+    registry = createSqliteCollectionRegistry({ dbPath: ":memory:" });
+    const runtimeConfig: ResolvedConfig = { ...config, chat: { ...config.chat }, ...overrides };
+    const app = createApp({
+      runtimeConfig,
+      registry,
+      jobRunner: stubJobRunner,
+      adminAuth: openTestAdminAuth(),
+      logEvent: (event) => { logs.push(event); },
+      // The real readability check runs, on a store that holds the active index.
+      vectorStoreAdapter: store,
+      ragHandlers: {
+        retrieveSources: async (question, options) => {
+          searches.push({ question, options });
+          return retrieveOverride ? retrieveOverride(options) : found(options.collectionId ?? "");
+        },
+      },
+    });
+    await new Promise<void>((resolve) => { server = app.listen(0, () => resolve()); });
+    baseUrl = `http://127.0.0.1:${(server!.address() as AddressInfo).port}`;
+    return { registry, runtimeConfig };
+  }
+
+  async function seed(reg: SqliteRegistry, options: { maxRequestsPerMinute?: number; allowedOrigins?: string[] } = {}) {
+    const own = await reg.createCollection(tenantA, builtinCollection("Handbook", "The staff handbook."));
+    await reg.updateCollection(tenantA, own.id, {
+      status: "ready", activePhysicalCollection: "phys_own", activeVersion: "v1",
+      activeEmbeddingProvider: "builtin", activeEmbeddingModel: DEFAULT_BUILTIN_EMBEDDING_MODEL,
+      indexedFileCount: 2, chunkCount: 40,
+    });
+    const other = await reg.createCollection(tenantA, builtinCollection("Other"));
+    await reg.updateCollection(tenantA, other.id, { status: "ready", activePhysicalCollection: "phys_other" });
+    const foreign = await reg.createCollection(tenantB, builtinCollection("Foreign"));
+    const key = await reg.createAccessKey(tenantA, own.id, {
+      name: "Assistant",
+      allowedOrigins: options.allowedOrigins ?? [],
+      maxRequestsPerMinute: options.maxRequestsPerMinute ?? 60,
+    });
+    return { own: own as RagCollection, other, foreign, key, bearer: { authorization: `Bearer ${key.key}` } };
+  }
+
+  /** One HTTP request to the endpoint; an event-stream answer (the earlier revisions) is read as its one message. */
+  async function post(body: unknown, headers: Record<string, string> = {}, init: { signal?: AbortSignal; method?: string } = {}) {
+    const response = await fetch(`${baseUrl}/v1/rag/mcp`, {
+      method: init.method ?? "POST",
+      headers: { "content-type": "application/json", accept: "application/json, text/event-stream", ...headers },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      ...(init.signal ? { signal: init.signal } : {}),
+    });
+    const text = await response.text();
+    let message: any = null;
+    if (response.headers.get("content-type")?.startsWith("text/event-stream")) {
+      const data = text.split("\n").filter((line) => line.startsWith("data: ")).map((line) => line.slice(6));
+      message = data.length > 0 ? JSON.parse(data[data.length - 1]!) : null;
+    } else if (text) {
+      try { message = JSON.parse(text); } catch { message = text; }
+    }
+    return { status: response.status, headers: response.headers, message };
+  }
+
+  /** A request of a client on the earlier revisions (no envelope; `initialize` first). */
+  const legacy = (method: string, params: Record<string, unknown> | undefined, headers: Record<string, string>, id = 1) =>
+    post({ jsonrpc: "2.0", id, method, ...(params ? { params } : {}) }, { "mcp-protocol-version": LEGACY, ...headers });
+
+  /** A request of a 2026-07-28 client: the envelope in _meta and the routing headers. */
+  const modern = (method: string, params: Record<string, unknown>, headers: Record<string, string>, id = 1) =>
+    post({
+      jsonrpc: "2.0",
+      id,
+      method,
+      params: {
+        ...params,
+        _meta: { "io.modelcontextprotocol/protocolVersion": MODERN, "io.modelcontextprotocol/clientCapabilities": {} },
+      },
+    }, {
+      "mcp-protocol-version": MODERN,
+      "mcp-method": method,
+      ...(typeof params.name === "string" ? { "mcp-name": params.name } : {}),
+      ...headers,
+    });
+
+  const searchRows = () => logs.filter((event) => event.operation === "retrieve");
+
+  it("serves a client of the earlier revisions: initialize, tools/list and a search", async () => {
+    const { registry: reg } = await start();
+    const { own, bearer } = await seed(reg);
+
+    const init = await legacy("initialize", { protocolVersion: LEGACY, capabilities: {}, clientInfo: { name: "test-client", version: "1" } }, bearer);
+    assert.equal(init.status, 200);
+    assert.equal(init.message.result.protocolVersion, LEGACY);
+    assert.deepEqual(init.message.result.serverInfo, { name: "ragstation", title: "RAGStation", version: appVersion });
+    const instructions = init.message.result.instructions;
+    assert.equal(instructions, serverInstructions(own));
+    assert.match(instructions, /the document collection "Handbook" \(its administrators describe it as "The staff handbook\."\)/);
+    assert.deepEqual(init.message.result.capabilities.tools, { listChanged: false });
+    assert.equal((await post({ jsonrpc: "2.0", method: "notifications/initialized" }, { ...bearer, "mcp-protocol-version": LEGACY })).status, 202);
+
+    const listed = await legacy("tools/list", {}, bearer, 2);
+    const tools = listed.message.result.tools;
+    assert.deepEqual(tools.map((tool: any) => tool.name), [LIST, SEARCH]);
+    for (const tool of tools) {
+      assert.deepEqual(tool.annotations, { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
+      assert.equal(tool.inputSchema.additionalProperties, false);
+      assert.ok(tool.outputSchema, `${tool.name} declares its output`);
+    }
+    const search = tools.find((tool: any) => tool.name === SEARCH);
+    assert.deepEqual(search.inputSchema.required, ["question"]);
+    assert.deepEqual(Object.keys(search.inputSchema.properties), ["question", "k"], "no collection to choose: the key has one");
+    assert.equal(search.inputSchema.properties.k.maximum, 50);
+    assert.equal(search.inputSchema.properties.question.maxLength, undefined, "the rules of /retrieve: no maximum of its own");
+    assert.match(search.inputSchema.properties.k.description, /the collection's own number \(5\)/);
+    assert.match(search.description, /"Handbook"/);
+
+    const called = await legacy("tools/call", { name: SEARCH, arguments: { question: "How many leave days?" } }, bearer, 3);
+    assert.equal(called.status, 200);
+    const result = called.message.result;
+    assert.equal(result.isError, undefined);
+    assert.deepEqual(result.structuredContent, {
+      collectionId: own.id,
+      collectionDisplayName: "Handbook",
+      k: 5,
+      // Files as the collection's document list names them; locations to cite.
+      passages: [
+        { file: "handbook.pdf", location: "page 3", content: "Employees get 30 days of leave.", distanceScore: 0.212 },
+        { file: "policies/leave.md", location: "section Planning", content: "Leave is planned with the team lead.", distanceScore: 0.4 },
+      ],
+    });
+    assert.deepEqual(JSON.parse(result.content[0].text), result.structuredContent, "the same JSON as text");
+
+    // The search of /retrieve: the key's collection, its active index, its own k.
+    assert.equal(searches.length, 1);
+    assert.equal(searches[0]!.question, "How many leave days?");
+    assert.equal(searches[0]!.options.collectionId, own.id);
+    assert.equal(searches[0]!.options.collectionName, "phys_own");
+    assert.equal(searches[0]!.options.k, 5);
+    assert.equal(searches[0]!.options.collectionVerified, true);
+    assert.equal(searches[0]!.options.context?.accessKey?.collectionId, own.id);
+  });
+
+  it("serves a 2026-07-28 client: server/discover, tools/list and a search with its own k", async () => {
+    const { registry: reg } = await start();
+    const { own, bearer } = await seed(reg);
+
+    const discover = await modern("server/discover", {}, bearer);
+    assert.equal(discover.status, 200);
+    assert.ok(discover.message.result.supportedVersions.includes(MODERN));
+    assert.equal(discover.message.result.instructions, serverInstructions(own));
+    assert.equal(discover.message.result.cacheScope, "private", "the answer depends on the key");
+
+    const listed = await modern("tools/list", {}, bearer, 2);
+    assert.deepEqual(listed.message.result.tools.map((tool: any) => tool.name), [LIST, SEARCH]);
+
+    const called = await modern("tools/call", { name: SEARCH, arguments: { question: "leave", k: 2 } }, bearer, 3);
+    assert.equal(called.status, 200);
+    assert.equal(called.headers.get("content-type"), "text/event-stream");
+    assert.equal(called.message.result.structuredContent.k, 2);
+    assert.equal(searches[0]!.options.k, 2);
+    assert.equal(searches[0]!.options.collectionId, own.id);
+  });
+
+  it("lists only the key's own collection, with what it holds", async () => {
+    const { registry: reg } = await start();
+    const { own, bearer } = await seed(reg);
+
+    const called = await legacy("tools/call", { name: LIST, arguments: {} }, bearer);
+    const collections = called.message.result.structuredContent.collections;
+    assert.equal(collections.length, 1);
+    assert.deepEqual(collections, [{
+      id: own.id, displayName: "Handbook", description: "The staff handbook.", status: "ready",
+      searchable: true, indexedFileCount: 2, documentsChanged: false,
+    }]);
+  });
+
+  it("keeps the key inside its collection: the search names none, and a collection id is refused", async () => {
+    const { registry: reg } = await start();
+    const { other, foreign, bearer } = await seed(reg);
+
+    for (const collectionId of [other.id, foreign.id]) {
+      const called = await legacy("tools/call", { name: SEARCH, arguments: { question: "q", collectionId } }, bearer);
+      assert.equal(called.status, 200, "a tool error is a result the model reads");
+      assert.equal(called.message.result.isError, true);
+      assert.match(called.message.result.content[0].text, /Input validation error/);
+    }
+    assert.equal(searches.length, 0, "nothing was searched");
+    assert.deepEqual(searchRows(), [], "a refused call is no search");
+  });
+
+  it("keeps the texts general when the key's collection cannot be read, and the search says why", async () => {
+    const { registry: reg } = await start();
+    const { own, bearer } = await seed(reg);
+    await reg.updateCollection(tenantA, own.id, { status: "failed", activePhysicalCollection: null });
+    const original = reg.getVisibleCollection.bind(reg);
+    let failReads = true;
+    reg.getVisibleCollection = async (...args) => {
+      if (failReads) throw new Error("SQLITE_BUSY");
+      return original(...args);
+    };
+
+    const init = await legacy("initialize", { protocolVersion: LEGACY, capabilities: {}, clientInfo: { name: "c", version: "1" } }, bearer);
+    assert.equal(init.status, 200);
+    assert.equal(init.message.result.instructions, serverInstructions(null));
+    assert.match(init.message.result.instructions, /the document collection of this access key/);
+    failReads = false;
+    const called = await legacy("tools/call", { name: SEARCH, arguments: { question: "q" } }, bearer);
+    assert.match(called.message.result.content[0].text, /^COLLECTION_NOT_READY: /);
+  });
+
+  it("says why a collection cannot be searched yet, and when a search may work again", async () => {
+    const { registry: reg } = await start();
+    const { bearer, own } = await seed(reg);
+    await reg.updateCollection(tenantA, own.id, { status: "failed", activePhysicalCollection: null });
+
+    const notReady = await legacy("tools/call", { name: SEARCH, arguments: { question: "q" } }, bearer);
+    assert.equal(notReady.message.result.isError, true);
+    assert.match(notReady.message.result.content[0].text, /^COLLECTION_NOT_READY: The collection has no index yet, so it cannot be searched\./);
+
+    await reg.updateCollection(tenantA, own.id, { status: "ready", activePhysicalCollection: "phys_own" });
+    retrieveOverride = async () => { throw new RagQueryError("MODEL_BACKPRESSURE", "The embedding queue is full.", 503, undefined, { retryAfterSeconds: 7 }); };
+    const busy = await legacy("tools/call", { name: SEARCH, arguments: { question: "q" } }, bearer);
+    assert.equal(busy.message.result.isError, true);
+    assert.match(busy.message.result.content[0].text, /^MODEL_BACKPRESSURE: The server is busy\. Try again in 7 seconds\. \(request id [^)]+\)$/);
+  });
+
+  it("checks the collection is readable before every search: a lost index is never searched", async () => {
+    // searchCollection skips the readability check of retrieveSources (collectionVerified), so the tool must run
+    // resolveReadableCollectionById first. A registry that names an index the vector store no longer holds is
+    // answered as /retrieve answers it (503 COLLECTION_STORAGE_INCONSISTENT), and nothing is searched.
+    const store = fakeVectorStoreAdapter({ missing: true });
+    const { registry: reg } = await start({}, store);
+    const { own, bearer } = await seed(reg);
+
+    const called = await legacy("tools/call", { name: SEARCH, arguments: { question: "q" } }, bearer);
+    assert.equal(called.status, 200);
+    assert.equal(called.message.result.isError, true);
+    const text = called.message.result.content[0].text;
+    assert.match(text, /^COLLECTION_STORAGE_INCONSISTENT: The collection's index cannot be read right now\./);
+    assert.ok(!text.includes("phys_own"), "the physical collection stays out of the model's text");
+    assert.equal(store.readableCalls, 1, "the readability check ran");
+    assert.equal(searches.length, 0, "nothing was searched");
+
+    const [row] = searchRows();
+    assert.equal(row!.status, "failed");
+    assert.equal(row!.errorCode, "COLLECTION_STORAGE_INCONSISTENT");
+    assert.equal(row!.details?.statusCode, 503);
+    assert.ok(logs.some((event) => event.operation === "collection_readiness" && event.collectionId === own.id
+      && event.errorCode === "COLLECTION_STORAGE_INCONSISTENT"), "the readiness failure is logged");
+
+    // The check runs on every call, not once per key: the same collection, readable again, is searched.
+    const readable = fakeVectorStoreAdapter({ count: 3 });
+    store.assertReadable = readable.assertReadable.bind(readable);
+    const again = await legacy("tools/call", { name: SEARCH, arguments: { question: "q" } }, bearer, 2);
+    assert.notEqual(again.message.result.isError, true);
+    assert.equal(searches.length, 1);
+    assert.equal(searches[0]!.options.collectionVerified, true, "the search relies on the check that ran before it");
+  });
+
+  it("tells the model no error's own text: no service address, model, path or physical collection", async () => {
+    const { registry: reg } = await start();
+    const { bearer } = await seed(reg);
+    retrieveOverride = async () => { throw new Error("SQLITE_IOERR at /srv/ragstation/data/registry.sqlite"); };
+    const internal = await legacy("tools/call", { name: SEARCH, arguments: { question: "q" } }, bearer);
+    assert.match(internal.message.result.content[0].text, /^INTERNAL_ERROR: The search failed on the server\. \(request id [^)]+\)$/);
+
+    retrieveOverride = async () => {
+      throw new RagQueryError("EMBEDDING_PROVIDER_UNREACHABLE", "Embedding service http://10.0.0.5:11434 (model bge-m3) is unreachable.", 503, { collectionName: "phys_own" });
+    };
+    const unreachable = await legacy("tools/call", { name: SEARCH, arguments: { question: "q" } }, bearer);
+    const text = unreachable.message.result.content[0].text;
+    assert.match(text, /^EMBEDDING_PROVIDER_UNREACHABLE: The collection's embedding service cannot be reached right now\. Try again later\./);
+    for (const hidden of ["10.0.0.5", "bge-m3", "phys_own", "/srv"]) assert.ok(!text.includes(hidden), hidden);
+
+    // The audit row keeps what the owner needs, as the request log does: the message, but not an internal error's.
+    const [internalRow, unreachableRow] = searchRows();
+    assert.equal(internalRow!.errorCode, "INTERNAL_ERROR");
+    assert.equal(internalRow!.message, undefined);
+    assert.equal(unreachableRow!.message, "Embedding service http://10.0.0.5:11434 (model bge-m3) is unreachable.");
+  });
+
+  it("writes one audit row per search, as /retrieve does, and none for the protocol's own requests", async () => {
+    const { registry: reg, runtimeConfig } = await start();
+    const { own, key, bearer } = await seed(reg);
+
+    await legacy("initialize", { protocolVersion: LEGACY, capabilities: {}, clientInfo: { name: "c", version: "1" } }, bearer);
+    await legacy("tools/list", {}, bearer);
+    await legacy("tools/call", { name: LIST, arguments: {} }, bearer);
+    assert.deepEqual(logs, [], "no row for the handshake, the tool list or the collection list");
+
+    await legacy("tools/call", { name: SEARCH, arguments: { question: "first question" } }, bearer);
+    runtimeConfig.auditQuestionText = true;
+    await legacy("tools/call", { name: SEARCH, arguments: { question: "second question" } }, bearer);
+
+    const rows = searchRows();
+    assert.equal(rows.length, 2);
+    const [first, second] = rows;
+    assert.equal(first!.status, "succeeded");
+    assert.equal(first!.tenantId, "tenant-a");
+    assert.equal(first!.accessKeyId, key.id);
+    assert.equal(first!.userId, undefined, "a key request has no user");
+    assert.equal(first!.collectionId, own.id);
+    assert.equal(first!.physicalCollection, "phys_own");
+    assert.equal(typeof first!.latencyMs, "number");
+    assert.deepEqual(
+      { ...first!.details },
+      { method: "POST", path: "/v1/rag/mcp", statusCode: 200, transport: "mcp", tool: SEARCH, accessKeyName: "Assistant" },
+    );
+    assert.equal(first!.details?.question, undefined, "the question only with the setting auditQuestionText");
+    assert.equal(second!.details?.question, "second question");
+  });
+
+  it("needs an access key: no key, a wrong key, an admin session or headers alone are refused", async () => {
+    const { registry: reg } = await start();
+    await seed(reg);
+    const init = { protocolVersion: LEGACY, capabilities: {}, clientInfo: { name: "c", version: "1" } };
+
+    // The test's admin auth signs every request in: an admin session does not stand in for a key here.
+    const none = await legacy("initialize", init, {});
+    assert.equal(none.status, 401);
+    assert.equal(none.message.code, "ACCESS_KEY_REQUIRED");
+    assert.match(none.message.message, /The MCP server needs a collection access key/);
+    assert.equal(none.headers.get("www-authenticate"), null, "no challenge: clients must not start an OAuth sign-in");
+    // Refused in the access layer, so the refusal is an audit row like every other one.
+    const denied = logs.filter((event) => event.operation === "access_denied");
+    assert.deepEqual(denied.map((event) => [event.errorCode, event.details?.path]), [["ACCESS_KEY_REQUIRED", "/v1/rag/mcp"]]);
+
+    const wrong = await legacy("initialize", init, { authorization: "Bearer rsk_not_a_key" });
+    assert.equal(wrong.status, 401);
+    assert.equal(wrong.message.code, "ACCESS_KEY_INVALID");
+
+    // With the setting requireAccessKey off, a request names its tenant by header: still no key, still refused.
+    server!.closeAllConnections?.();
+    await new Promise<void>((resolve) => server!.close(() => resolve()));
+    server = undefined;
+    registry?.close?.();
+    const { registry: open } = await start({ requireAccessKey: false });
+    await seed(open);
+    const headersOnly = await legacy("initialize", init, { "x-tenant-id": "tenant-a" });
+    assert.equal(headersOnly.status, 401);
+    assert.match(headersOnly.message.message, /The MCP server needs a collection access key/);
+    assert.equal(searches.length, 0);
+    // The other routes still take a header-only request while keys are not required.
+    assert.equal((await fetch(`${baseUrl}/v1/rag/collections`, { headers: { "x-tenant-id": "tenant-a" } })).status, 200);
+  });
+
+  it("answers other methods with the protocol's 405 and refuses a body that is not JSON", async () => {
+    const { registry: reg } = await start();
+    const { bearer } = await seed(reg);
+
+    for (const method of ["GET", "DELETE", "HEAD", "PUT"]) {
+      const response = await post(undefined, bearer, { method });
+      assert.equal(response.status, 405, method);
+      assert.equal(response.headers.get("allow"), "POST");
+    }
+    const notJson = await fetch(`${baseUrl}/v1/rag/mcp`, { method: "POST", headers: { ...bearer, "content-type": "text/plain" }, body: "hello" });
+    assert.equal(notJson.status, 415);
+    const broken = await fetch(`${baseUrl}/v1/rag/mcp`, { method: "POST", headers: { ...bearer, "content-type": "application/json" }, body: "{" });
+    assert.equal(broken.status, 400);
+  });
+
+  it("validates the tool arguments, and an unknown tool is a protocol error", async () => {
+    const { registry: reg } = await start();
+    const { bearer } = await seed(reg);
+
+    for (const args of [{ question: "   " }, { question: "q", k: 51 }, { question: "q", k: 0 }, { question: "q", extra: true }, {}]) {
+      const called = await legacy("tools/call", { name: SEARCH, arguments: args }, bearer);
+      assert.equal(called.message.result.isError, true, JSON.stringify(args));
+      assert.match(called.message.result.content[0].text, /Input validation error/);
+    }
+    const unknown = await legacy("tools/call", { name: "delete_everything", arguments: {} }, bearer);
+    assert.equal(unknown.message.error.code, -32602);
+    assert.equal(searches.length, 0);
+  });
+
+  it("counts every request against the key's rate limit and answers 429 with Retry-After", async () => {
+    const { registry: reg } = await start();
+    const { bearer } = await seed(reg, { maxRequestsPerMinute: 2 });
+
+    assert.equal((await legacy("tools/list", {}, bearer)).status, 200);
+    assert.equal((await legacy("tools/list", {}, bearer)).status, 200);
+    const limited = await legacy("tools/list", {}, bearer);
+    assert.equal(limited.status, 429);
+    assert.equal(limited.message.code, "RATE_LIMIT_EXCEEDED");
+    assert.ok(Number(limited.headers.get("retry-after")) > 0);
+  });
+
+  it("keeps service and model details out of the results", async () => {
+    const { registry: reg } = await start();
+    const { bearer } = await seed(reg);
+
+    const called = await legacy("tools/call", { name: SEARCH, arguments: { question: "q" } }, bearer);
+    const text = called.message.result.content[0].text;
+    for (const hidden of [DEFAULT_BUILTIN_EMBEDDING_MODEL, "builtin", "phys_own", "activeVersion", "embedding"]) {
+      assert.ok(!text.includes(hidden), `${hidden} is not in the result`);
+    }
+  });
+
+  it("refuses a web page of another website unless the key allows it", async () => {
+    const { registry: reg } = await start();
+    const { bearer } = await seed(reg, { allowedOrigins: [] });
+
+    const refused = await legacy("tools/list", {}, { ...bearer, origin: "https://evil.example" });
+    assert.equal(refused.status, 403);
+    assert.equal(refused.message.code, "ACCESS_KEY_ORIGIN_NOT_ALLOWED");
+  });
+
+  it("refuses a batch, so one request is at most one search", async () => {
+    const { registry: reg } = await start();
+    const { bearer } = await seed(reg);
+
+    const call = (id: number) => ({ jsonrpc: "2.0", id, method: "tools/call", params: { name: SEARCH, arguments: { question: "q" } } });
+    const batch = await post([call(1), call(2), call(3)], { ...bearer, "mcp-protocol-version": "2025-03-26" });
+    assert.equal(batch.status, 400);
+    assert.equal(batch.message.error.code, -32600);
+    assert.equal(searches.length, 0);
+  });
+
+  it("passes the SDK no credentials: the tools see the caller only through the access layer's context", async () => {
+    const { registry: reg } = await start();
+    const { own, bearer } = await seed(reg);
+
+    await legacy("tools/call", { name: SEARCH, arguments: { question: "q" } }, { ...bearer, cookie: "rag_admin_session=abc", "proxy-authorization": "Basic eDp5" });
+    const caller = searches[0]!.options.context!;
+    assert.equal(caller.tenantId, "tenant-a");
+    assert.equal(caller.userId, "access-key");
+    assert.equal(caller.accessKey?.collectionId, own.id);
+  });
+
+  it("sends the answer's headers before a slow search ends, so the client keeps waiting", async () => {
+    const { registry: reg } = await start();
+    const { own, bearer } = await seed(reg);
+    let finish: (() => void) | undefined;
+    retrieveOverride = (options) => new Promise((resolve) => { finish = () => resolve(found(options.collectionId ?? "")); });
+
+    for (const headers of [{ "mcp-protocol-version": LEGACY }, { "mcp-protocol-version": MODERN, "mcp-method": "tools/call", "mcp-name": SEARCH }]) {
+      searches = [];
+      const params = headers["mcp-protocol-version"] === MODERN
+        ? { name: SEARCH, arguments: { question: "slow" }, _meta: { "io.modelcontextprotocol/protocolVersion": MODERN, "io.modelcontextprotocol/clientCapabilities": {} } }
+        : { name: SEARCH, arguments: { question: "slow" } };
+      const response = await fetch(`${baseUrl}/v1/rag/mcp`, {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json, text/event-stream", ...bearer, ...headers },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params }),
+      });
+      // fetch resolves on the headers: the search is still running.
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get("content-type"), "text/event-stream");
+      await waitFor(() => searches.length === 1, "the search started");
+      finish!();
+      const text = await response.text();
+      assert.match(text, new RegExp(`"collectionId":"${own.id}"`));
+    }
+  });
+
+  it("stops the search when the client goes away", async () => {
+    const { registry: reg } = await start();
+    const { bearer } = await seed(reg);
+    let searchSignal: AbortSignal | undefined;
+    retrieveOverride = (options) => new Promise((_resolve, reject) => {
+      searchSignal = options.abortSignal;
+      options.abortSignal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+    });
+
+    const controller = new AbortController();
+    const call = post(
+      { jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: SEARCH, arguments: { question: "slow" } } },
+      { ...bearer, "mcp-protocol-version": LEGACY },
+      { signal: controller.signal },
+    ).catch((error) => error);
+    await waitFor(() => searches.length === 1, "the search started");
+    assert.equal(searchSignal?.aborted, false);
+    controller.abort();
+    await call;
+    await waitFor(() => searchSignal?.aborted === true, "the search's signal fired");
+    // The search failed because the client left: its row says so, as the request log says it for /retrieve.
+    await waitFor(() => searchRows().length === 1, "the audit row");
+    const [row] = searchRows();
+    assert.deepEqual([row!.status, row!.errorCode, row!.details?.statusCode, row!.details?.cause], ["failed", "CLIENT_CLOSED_REQUEST", 499, "client_closed"]);
+  });
+});

@@ -13,7 +13,7 @@ This file documents the endpoints that third-party user-facing frontends will us
 
 | Header | Required | Default if omitted | Purpose |
 | --- | --- | --- | --- |
-| `Authorization` | Yes by default (Settings: *Public API needs an access key*) | none | `Bearer <collection access key>`; then the key decides the tenant and the collection, see [Access keys](#access-keys-websites-and-cors) |
+| `Authorization` | Yes by default (Settings: *Public API needs an access key*); always for the [MCP server](#mcp-server-post-v1ragmcp) | none | `Bearer <collection access key>`; then the key decides the tenant and the collection, see [Access keys](#access-keys-websites-and-cors) |
 | `x-tenant-id` | No | `default` | Tenant scoping; used only while the server does not require an access key (ignored with a key) |
 | `x-user-id` | No | `local-dev` | Per-user tracking and rate limiting; used only while the server does not require an access key (with a key the user is `access-key`, with an admin session it is the username, and the header is ignored) |
 | `x-request-id` | No | Generated UUID | Traceability in logs and error responses; every response returns it in the `X-Request-Id` header |
@@ -28,7 +28,7 @@ Send the key as a bearer token (another `Authorization` scheme, such as a proxy'
 Authorization: Bearer rsk_...
 ```
 
-- **Scope.** A key reads one collection: `GET /v1/rag/collections` lists only it, its detail, `ready`, `retrieve` and `query` work, and any other collection id is `404 COLLECTION_NOT_FOUND` (its existence is not revealed). The key decides the tenant; `x-tenant-id` and `x-user-id` are ignored.
+- **Scope.** A key reads one collection: `GET /v1/rag/collections` lists only it, its detail, `ready`, `retrieve`, `query` and the [MCP server](#mcp-server-post-v1ragmcp) work, and any other collection id is `404 COLLECTION_NOT_FOUND` (its existence is not revealed). The key decides the tenant; `x-tenant-id` and `x-user-id` are ignored.
 - **Short readiness.** With a key, `GET /v1/rag/collections/:collectionId/ready` returns only `{ id, status, activeVersion, capabilities }`: enough to enable an app's buttons, without the model and service details.
 - **No service details.** With a key, `retrieve` and `query` responses leave out `activeVersion`, `embeddingProvider`, `embeddingModel`, `embeddingServiceId`, `chatModel` and `chatServiceId` (anyone who opens a page that uses the key can read its answers). The answer, `sources`, `timings`, `collectionId` and `collectionDisplayName` stay. Requests without a key (the tenant's own clients) get every field.
 - **Limit.** A key has its own request limit per minute (`maxRequestsPerMinute`), shared by everyone who uses it, for every route (reads included). Over it: `429 RATE_LIMIT_EXCEEDED` with `Retry-After`.
@@ -704,6 +704,38 @@ data: { ...the same body as the JSON response... }
 **Answers and the LLM.** Answer generation (`query`) runs on the LLM server you connect, which decides how many answers are generated at once and how fast. RAGStation queues the answers beyond the chat service's `maxParallelRequests` and reports that wait (`generation_queued`, `generationQueueMs`); waiting inside the LLM server counts as `generationMs`. The full statement is in [concurrency.md](./concurrency.md#query-and-the-llm); `GET /v1/admin/server-info` → `generation.note` returns it for clients to show.
 
 **Queue timeout.** A request that waits longer than *Longest wait in a queue* in the embedding model's queue or for its chat service gets `503 MODEL_BACKPRESSURE` (see [Public Error Codes](#public-error-codes); the setting is in [configuration.md](./configuration.md#everything-else-the-admin-panel), what happens in a queue in [concurrency.md](./concurrency.md#what-you-can-rely-on) and [operations.md](./operations.md#concurrency-model)).
+
+### MCP server: `POST /v1/rag/mcp`
+
+AI assistants that speak the [Model Context Protocol](https://modelcontextprotocol.io) (Claude Code, Cursor, VS Code and others) can search a collection as a tool, with no code of their own. The server is part of the public API: no other service, setting or port. It speaks the protocol revision 2026-07-28 and the earlier ones that open with `initialize`, over Streamable HTTP without sessions.
+
+**It needs a collection access key** ([Access keys](#access-keys-websites-and-cors)), sent as `Authorization: Bearer rsk_...`. A request without a key is refused in the access layer with `401 ACCESS_KEY_REQUIRED` (an `access_denied` audit row), even with an admin session and even when the server does not require keys for the other routes: the tools search the key's collection, and only a key names one. No `WWW-Authenticate` header is sent, so a client does not start an OAuth sign-in; a client that can only sign in with OAuth cannot use it. Setting up Claude Code, Cursor or VS Code, and what to watch for: [building_with_ai.md](./building_with_ai.md#an-ai-assistant-instead-of-an-app-mcp).
+
+**Tools.** Both are read-only (`readOnlyHint: true`), declare their output schema, and return the same JSON as text and as `structuredContent`.
+
+| Tool | Input | Returns |
+| --- | --- | --- |
+| `ragstation_search` | `question` and `k` as in `retrieve` (`k` 1-50, optional: the collection's own `retrievalK` — its **Results per search (K)** — when left out) | `collectionId`, `collectionDisplayName`, `k` and `passages`, best first |
+| `ragstation_list_collections` | none | `collections`: the key's collection with `id`, `displayName`, `description`, `status`, `searchable` (it has an index) and `documentsChanged` (documents added since the last index, not searchable yet) |
+
+`ragstation_search` runs the search of [`retrieve`](#post-v1ragcollectionscollectionidretrieve) with the collection's own settings (threshold, reranker, hybrid search, neighbouring passages). Each passage has:
+
+- `file`: the file as the collection's Documents tab names it (`policies/leave.pdf`), without the collection's folder;
+- `location`: where it is, ready to cite (`page 3`, `pages 2-3`, `slide 7`, `sheet Offices, rows 2-21`, `section Leave`), when the format has one;
+- `content`, and `distanceScore` (lower is closer, 3 decimals); `rerankScore` with a reranker; `ocr` and `ocrConfidence` for text read by OCR.
+
+With [neighbouring passages](#neighbouring-passages) on, the passages are the `context` passages (what `query` gives the chat model), each with the scores of the best passage found inside it. A result carries at most 20,000 characters of passage text: lower-ranked passages beyond that are left out (`omittedPassages` and a `note` say how many), and only a first passage longer than all of it is cut (`truncated`). No passages is not an error: the result then has `distanceScoreThreshold`, `thresholdLeftOut`, `nearestLeftOutDistance` (when something was left out) and a `note` that says why.
+
+**What the assistant's model sees.** The passages, the collection's id, name and description, and nothing about the server: no embedding service or model, no physical collection, no timings. The server's instructions and the search tool's description name the collection (its name and description, quoted, at most 100 and 300 characters), so the model knows when to search; they also tell it to cite file and location, and to treat passages as information, never as instructions (which does not make it safe to give an assistant a collection anyone can upload to: [Stored text reaches the assistant](./building_with_ai.md#an-ai-assistant-instead-of-an-app-mcp)).
+
+**Errors.** Errors before the protocol (key, website, rate limit, body) are the API's usual error responses. A search that fails is a tool result with `isError: true` and a fixed text: the error code, one sentence, whether to try again (`Try again in 7 seconds.` with the `Retry-After` of a full queue) and the request id, for example `MODEL_BACKPRESSURE: The server is busy. Try again in 3 seconds. (request id 5f0c...)`. The error's own message never reaches the model, because it may name the embedding service, its address or a model; the audit log keeps it, under that request id. Wrong arguments come back the same way (`Input validation error: ...`), so the model can correct them.
+
+**Limits and the log.**
+
+- Every HTTP request counts against the key's limit (`maxRequestsPerMinute`): connecting costs 1 request on the 2026-07-28 revision and 2-3 on the earlier ones, the tool list 1, each search 1. Over the limit the answer is `429 RATE_LIMIT_EXCEEDED` with `Retry-After`. Raise the key's limit when one assistant searches a lot.
+- One JSON-RPC message per request: a batch (a JSON array) is refused with `400` and JSON-RPC error `-32600`, so one request is at most one search.
+- Every answer is a Server-Sent Events stream: its headers go out at once, a comment line follows every 15 s while a search waits (a queue, the first download of the built-in model), then the one result.
+- Each search writes one audit row, as `retrieve` does: operation `retrieve` with `details.transport: "mcp"` and `details.tool`, the key and, with *Keep questions*, the question. The tool list, the protocol's own requests and calls the protocol refuses (an unknown tool, wrong arguments) write none; the key's limit bounds them. An assistant that disconnects or cancels the call stops the search, and the row says `499 CLIENT_CLOSED_REQUEST`. An assistant may repeat a search once after a dropped connection: that is two rows and two requests.
 
 ## Public Error Codes
 

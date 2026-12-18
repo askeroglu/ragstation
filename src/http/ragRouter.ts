@@ -16,6 +16,7 @@ import { loadCollectionSystemPrompt } from "../systemPrompts.js";
 import { buildCollectionReadinessPayload } from "./collectionReadiness.js";
 import type { RagCollection } from "../collections/types.js";
 import { openStageStream, wantsStageStream, type StageStream } from "./stageStream.js";
+import { createMcpEndpoint } from "../mcp/server.js";
 
 function mapToPublicCollectionDTO(c: RagCollection) {
   return {
@@ -294,6 +295,15 @@ export function createRagRouter(deps: AppDependencies, runtimeConfig: ResolvedCo
       else next(error);
     }
   });
+
+  // The MCP server (AI assistants list and search the key's collection as tools). One route for every method, so
+  // the handler cannot run twice for one request; the methods that are not POST get the protocol's 405 from the
+  // SDK. Only POST reads the registry, so only POST runs requireRegistry.
+  const mcp = createMcpEndpoint(deps, runtimeConfig);
+  router.all("/mcp", (req, res, next) => {
+    if (req.method === "POST") requireRegistry(req, res, next);
+    else next();
+  }, mcp);
 
   return router;
 }

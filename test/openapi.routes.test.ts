@@ -32,8 +32,20 @@ function literalRoutes(source: string, prefix: string, receiver = "router"): str
   return routes;
 }
 
-async function codeRoutes(): Promise<Set<string>> {
+/**
+ * `router.all("/path"` calls. They register every method, so a documented method of such a path is in the code
+ * whichever method it names; the methods the endpoint answers with the protocol's 405 are not routes of the API
+ * and are not listed here as routes.
+ */
+function anyMethodRoutes(source: string, prefix: string, receiver = "router"): string[] {
+  return [...source.matchAll(new RegExp(`\\b${receiver}\\.all\\(\\s*"([^"]+)"`, "g"))]
+    .map((match) => normalize(prefix + match[1]!));
+}
+
+/** The routes the code registers, and the paths it registers for every method (`router.all`). */
+async function codeRoutes(): Promise<{ routes: Set<string>; anyMethods: Set<string> }> {
   const routes: string[] = [];
+  const anyMethods: string[] = [];
   const adminFiles = [
     "src/http/adminRouter.ts",
     "src/http/userRoutes.ts",
@@ -46,6 +58,7 @@ async function codeRoutes(): Promise<Set<string>> {
   for (const file of adminFiles) routes.push(...literalRoutes(await read(file), "/v1/admin"));
   routes.push(...literalRoutes(await read("src/http/ragRouter.ts"), "/v1/rag"));
   routes.push(...literalRoutes(await read("src/app.ts"), "", "app"));
+  anyMethods.push(...anyMethodRoutes(await read("src/http/ragRouter.ts"), "/v1/rag"));
 
   // registerServiceConnectionRoutes(router, "<basePath>", ...) adds the same five routes for every kind of service.
   const serviceSources = (await Promise.all(adminFiles.map(read))).join("\n");
@@ -61,7 +74,7 @@ async function codeRoutes(): Promise<Set<string>> {
     const full = `/v1/admin${base}`;
     routes.push(`GET ${full}`, `POST ${full}`, `POST ${full}/test`, `PATCH ${full}/{}`, `DELETE ${full}/{}`);
   }
-  return new Set(routes);
+  return { routes: new Set(routes), anyMethods: new Set(anyMethods) };
 }
 
 async function openApiRoutes(): Promise<Set<string>> {
@@ -83,11 +96,11 @@ async function openApiRoutes(): Promise<Set<string>> {
 
 describe("OpenAPI and the admin route table match the routes in the code", () => {
   it("documents every route the code registers, and no route it does not", async () => {
-    const code = await codeRoutes();
+    const { routes: code, anyMethods } = await codeRoutes();
     const documented = await openApiRoutes();
     assert.ok(code.size > 50, `expected the source scan to find the API routes, found ${code.size}`);
     const undocumented = [...code].filter((route) => !documented.has(route)).sort();
-    const stale = [...documented].filter((route) => !code.has(route)).sort();
+    const stale = [...documented].filter((route) => !code.has(route) && !anyMethods.has(route.split(" ")[1]!)).sort();
     assert.deepEqual(undocumented, [], "routes missing from docs/openapi.yaml");
     assert.deepEqual(stale, [], "docs/openapi.yaml paths that the code does not register");
   });
@@ -95,7 +108,7 @@ describe("OpenAPI and the admin route table match the routes in the code", () =>
   it("gives every signed-in admin route a capability (ADMIN_ROUTE_PATTERNS), so none skips the role and CSRF checks", async () => {
     // Sign-in and first-run setup are registered before the session check and need no capability.
     const open = new Set(["/v1/admin/auth/login", "/v1/admin/auth/logout", "/v1/admin/auth/session", "/v1/admin/auth/action-token", "/v1/admin/setup"]);
-    const missing = [...(await codeRoutes())]
+    const missing = [...(await codeRoutes()).routes]
       .filter((route) => route.split(" ")[1].startsWith("/v1/admin/"))
       .filter((route) => !open.has(route.split(" ")[1]))
       .filter((route) => {

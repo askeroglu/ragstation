@@ -68,7 +68,7 @@ export const SETTING_DEFINITIONS: readonly SettingDefinition[] = [
   {
     key: "requireAccessKey", group: "apps", type: "boolean",
     label: "Public API needs an access key",
-    description: "On: every /v1/rag request needs a collection access key (or an admin session). Off: anyone who can reach the server reads every collection with just an x-tenant-id header.",
+    description: "On: every /v1/rag request needs a collection access key (or an admin session). Off: anyone who can reach the server reads every collection with just an x-tenant-id header. The MCP server needs a key either way.",
     schema: z.boolean(),
   },
   {

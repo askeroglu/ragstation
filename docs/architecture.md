@@ -17,7 +17,7 @@ The goal is to take a single user question and:
 3. give this context to the LLM,
 4. return the answer through the API.
 
-For this reason the architecture is kept simple on purpose. There is no router, tool orchestration, self-reflection, multi-hop planning or agent loop.
+For this reason the architecture is kept simple on purpose. There is no router, tool orchestration, self-reflection, multi-hop planning or agent loop. An AI assistant that wants one runs it itself, over `/retrieve` or the [MCP server](#mcp-server).
 
 ## 2. What is a vanilla RAG backend?
 
@@ -147,6 +147,7 @@ The HTTP surface of the repo consists of these main endpoints:
 - `GET /v1/rag/collections/:collectionId/ready`
 - `POST /v1/rag/collections/:collectionId/retrieve`
 - `POST /v1/rag/collections/:collectionId/query`
+- `POST /v1/rag/mcp` (the MCP server, see [MCP server](#mcp-server))
 
 This surface gathers the query/retrieve flow, collection discovery, the admin lifecycle and operational health information inside the same backend boundary. The CLI flow (`npm run index`, `npm run admin:reset-password`) exists for operator convenience; first-run setup is not done with an onboarding CLI but in the panel; the CLI follows the same registry rules as the HTTP admin surface.
 
@@ -433,6 +434,18 @@ Example error cases:
 - `503` / `502` / `409`: the same embedding errors as query (`EMBEDDING_PROVIDER_NOT_CONFIGURED`, `EMBEDDING_PROVIDER_UNREACHABLE`, `EMBEDDING_PROVIDER_ERROR`, `EMBEDDING_DIMENSION_MISMATCH`)
 
 This endpoint is not a required part of the product flow; its main job is to make it easy to observe retrieval quality independently of generation.
+
+#### MCP server
+
+`POST /v1/rag/mcp` lets AI assistants (Claude Code, Cursor, VS Code, ...) search a collection as a tool over the Model Context Protocol. It is one more route of the public router, behind the same access layer, request log, body parser and rate limiter as `retrieve`; behaviour and fields: [user_api_endpoints.md](./user_api_endpoints.md#mcp-server-post-v1ragmcp). Why it is built this way:
+
+- **The official SDK, in one file.** [src/mcp/server.ts](../src/mcp/server.ts) is the only file that imports `@modelcontextprotocol/server` (the protocol: both the 2026-07-28 revision and the earlier ones that open with `initialize`, the JSON-RPC errors, the tool schemas). [src/mcp/toolResults.ts](../src/mcp/toolResults.ts) shapes results and errors for a model and has no SDK import, so it is tested on its own. LangChain has no MCP server class, so the LangChain-first rule does not apply; the search itself is the one of `retrieve` (`searchCollection`, over `retrieveSources`).
+- **Our own Express bridge, not `@modelcontextprotocol/node`.** That package would add Hono and its Node server to turn Express requests into web `Request`s; the bridge in `server.ts` does it in a few lines: the body `express.json` already parsed, the headers without `Authorization` and `Cookie` (the access layer used the key; the SDK sees the caller only through the request context it is handed), and an abort signal that fires when the client goes away.
+- **Stateless.** One MCP server object per HTTP request (well under a millisecond), no sessions, nothing kept between requests: it works behind any proxy and with several clients at once, and the per-key texts (instructions naming the collection) are never shared between keys.
+- **Access keys only.** The tools search the key's collection, so a request without a key (an admin session, or a header-only request while keys are not required) has nothing to search: the access layer ([src/http/ragAccess.ts](../src/http/ragAccess.ts)), the one place that admits callers, refuses it with `401 ACCESS_KEY_REQUIRED` and an `access_denied` row, before the body is read; the endpoint only fails closed behind it. The search tool takes no collection id: a key reaches one collection, and a model asked to choose would invent ids. No OAuth: no `WWW-Authenticate` header, so clients do not start a sign-in.
+- **What reaches an outside model is an allow-list.** Every field of a result is copied by name, so a field added to the retrieval result later does not reach the model by itself; the service fields `retrieve` hides from keys never do. Error texts are fixed sentences per code, because the API's messages may name the embedding service, its address or a model; the audit log keeps the real message under the request id.
+- **Bounded per request.** One JSON-RPC message per request (batches are refused), so the key's rate limit, which counts HTTP requests, also bounds searches; at most 20,000 characters of passage text per result; the question and `k` follow the rules of `retrieve`. Answers are Server-Sent Events with keep-alive comments, so a client waits for a slow search instead of giving up.
+- **No answer tool.** The assistant is itself a language model with the conversation; a server-written answer would hide the passages, spend the tenant's chat service and fail where none is configured.
 
 #### Admin API endpoints (management)
 
@@ -1134,7 +1147,6 @@ The remaining gaps are more about system maturity than about the core architectu
 - measuring test coverage (tests exist; coverage and quality measurement do not)
 - richer retrieval (metadata filters; reranking and hybrid search exist) and more file formats
 - richer observability (metrics)
-- an MCP server
 
 The planned features are listed in [roadmap.md](roadmap.md).
 

@@ -20,6 +20,36 @@ You choose what the app shows: written answers (needs a chat LLM) or only the ma
 
 Use a coding agent when you need more than that: your own UI, your own LLM on top of the retrieved passages, or an admin tool for collections, documents and jobs.
 
+## An AI assistant instead of an app (MCP)
+
+If you want an AI assistant (Claude Code, Cursor, VS Code and others) to answer from the documents, you need no app: the assistant searches the collection itself through RAGStation's [MCP server](./user_api_endpoints.md#mcp-server-post-v1ragmcp), with a collection access key (created in **Use in your app**). Claude Code:
+
+```bash
+claude mcp add --transport http handbook http://localhost:3010/v1/rag/mcp --header "Authorization: Bearer rsk_..."
+```
+
+Or a project's `.mcp.json` (Cursor and VS Code take the same address and header in their own MCP settings):
+
+```json
+{
+  "mcpServers": {
+    "handbook": {
+      "type": "http",
+      "url": "http://localhost:3010/v1/rag/mcp",
+      "headers": { "Authorization": "Bearer rsk_..." }
+    }
+  }
+}
+```
+
+- A key reads one collection, so give each collection its own entry with its own name.
+- Use an address the assistant's computer reaches: `localhost` works only on the server's own computer.
+- An assistant that runs only local (stdio) servers, or that signs in only with OAuth, cannot use it directly.
+- The coding agent of the next sections can use it too: with the server in its settings it looks things up in the collection while it writes the app.
+- The key in an assistant's settings file reads the collection like any other copy of it: do not commit that file to a shared repository with the key in it. Deleting the key stops it at once.
+
+**Stored text reaches the assistant.** A passage is document text, and the collection's name and description are text an admin typed. Anyone who can upload a document to the collection can therefore put text in front of the assistant's model (a *prompt injection*). The server's instructions frame that text, but cannot stop a model from following it: give an assistant that runs tools without asking a key only for collections whose documents you trust.
+
 ## What to give the coding agent
 
 Give the agent these files:

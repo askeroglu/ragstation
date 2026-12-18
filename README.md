@@ -33,6 +33,7 @@ Who it is for:
 - **Neighbouring passages (Optional).** When an answer continues across a chunk boundary, each passage found is also returned merged with the chunks just before and after it (`context`, in Retrieve and Query; Query gives it to the language model, so an answer no longer stops at a chunk edge); on for new collections, switched per collection, the passages found and their order unchanged, and no re-index is needed.
 - **Your own retrieval models.** Add any embedding or reranker model from Hugging Face by its id (it is checked, downloaded in the background and tested first) and choose it for your collections; it runs on the CPU inside RAGStation, with no external service.
 - **Re-index without downtime.** A new index is built next to the active one and replaces it only when it is complete; an incremental re-index embeds only the files that changed. **Jobs** shows who started each job (a person or the folder check) and which files were added, changed or removed.
+- **Search from AI assistants (MCP).** Claude Code, Cursor, VS Code and other assistants that speak the Model Context Protocol search a collection as a tool, with its access key: passages with their file and location to cite, and no setup on the server ([details](docs/user_api_endpoints.md#mcp-server-post-v1ragmcp)).
 - **Ready for your app or website.** Per-collection access keys (read only, allowed websites, their own request limit) and ready-made code: a chat widget to paste into any web page, JavaScript, curl, PowerShell and Python.
 - **An admin panel for everything.** Collections, documents, index jobs, a Playground to try searches, embedding and chat services, users, settings, the audit log and system health. It shows the running version, tells admins when a newer release is out (with the update commands to copy) and links each view to its help.
 - **Users and roles.** Sign-in with viewer, operator and admin roles, a one-time setup code for the first admin, protected changes and an audit log of who changed what.
@@ -279,7 +280,7 @@ const prompt = `Answer only from this context:\n\n${context}\n\nQuestion: ${ques
 - A runnable browser example is at `http://localhost:3010/test-frontend/` (source in [test_frontend/](test_frontend/README.md)). The full API is in [docs/user_api_endpoints.md](docs/user_api_endpoints.md), [docs/http_workflows.md](docs/http_workflows.md) and [docs/openapi.yaml](docs/openapi.yaml).
 - Your app can also manage collections and their documents over the admin API: create a collection, upload or delete documents, re-index and follow the job, as shown in [Level 2](#level-2--search-your-own-documents). Every endpoint is in [docs/admin_api_endpoints.md](docs/admin_api_endpoints.md).
 - Building the app with an AI coding agent (Claude Code, Cursor, ...): [docs/building_with_ai.md](docs/building_with_ai.md) says what to give the agent and has a prompt to copy.
-- AI assistants: an MCP server that exposes retrieval as a tool is planned ([roadmap](docs/roadmap.md)).
+- AI assistants (Claude Code, Cursor, VS Code, ...) can search a collection as an MCP tool, with the collection's access key: the server is `/v1/rag/mcp` ([docs/user_api_endpoints.md](docs/user_api_endpoints.md#mcp-server-post-v1ragmcp)).
 
 ### Put a collection into an app or a website
 

@@ -1,0 +1,210 @@
+import assert from "node:assert/strict";
+import path from "node:path";
+import { describe, it } from "node:test";
+import type { RagCollection } from "../src/collections/types.js";
+import { HttpError } from "../src/http/errors.js";
+import { collectionFilePrefixes, collectionSummary, quotedAdminText, searchResultForModel, toolError } from "../src/mcp/toolResults.js";
+import { RagQueryError, type RetrievalResult } from "../src/rag.js";
+
+/** How the MCP tools present a collection, a search result and an error to a language model. */
+const context = { tenantId: "default", userId: "access-key", requestId: "req-1" };
+const projectRoot = path.resolve("/srv/ragstation");
+const runtimeConfig = { projectRoot, uploadsDir: path.join(projectRoot, "data", "collections"), sourceFoldersDir: null };
+const collection = { id: "handbook", displayName: "Handbook", sourceFolder: null };
+const file = (name: string) => `data/collections/handbook/${name}`;
+
+describe("collectionSummary", () => {
+  it("names what a collection holds and whether it can be searched", () => {
+    const summary = collectionSummary({
+      id: "handbook", displayName: "Handbook", description: "Staff rules.", status: "ready", activePhysicalCollection: "phys_1",
+      indexedFileCount: 3, chunkCount: 80, embeddingModel: "secret-model", indexState: { documentsChanged: true },
+    } as unknown as RagCollection);
+    assert.deepEqual(summary, {
+      id: "handbook", displayName: "Handbook", description: "Staff rules.", status: "ready", searchable: true,
+      indexedFileCount: 3, documentsChanged: true,
+    }, "an allow-list: no model, service or physical collection");
+  });
+
+  it("is not searchable before its first index, and says null for what it does not know", () => {
+    const summary = collectionSummary({ id: "new", displayName: "New", status: "draft" } as unknown as RagCollection);
+    assert.deepEqual(summary, {
+      id: "new", displayName: "New", description: null, status: "draft", searchable: false, indexedFileCount: null, documentsChanged: false,
+    });
+  });
+});
+
+describe("collectionFilePrefixes", () => {
+  it("is the upload folder as /retrieve shows it, and a folder collection's server folder", () => {
+    assert.deepEqual(collectionFilePrefixes(collection, runtimeConfig), ["data/collections/handbook/"]);
+    assert.deepEqual(
+      collectionFilePrefixes({ id: "hr", sourceFolder: "/hr/policies/" }, { ...runtimeConfig, sourceFoldersDir: path.resolve("/srv/folders") }),
+      ["data/collections/hr/", "hr/policies/"],
+    );
+  });
+
+  it("has no upload folder for an id that names none", () => {
+    assert.deepEqual(collectionFilePrefixes({ id: "../x", sourceFolder: null }, runtimeConfig), []);
+  });
+});
+
+describe("searchResultForModel", () => {
+  it("gives the found passages best first: the file as the document list names it, a location, rounded numbers", () => {
+    const result: RetrievalResult = {
+      distanceScoreThreshold: 1,
+      thresholdLeftOut: 0,
+      sources: [
+        { content: "Row text", sourcePath: file("sheets/offices.xlsx"), sheet: "Offices", rowStart: 2, rowEnd: 21, distanceScore: 0.123456, rerankScore: 0.987654, keywordRank: 1 },
+        { content: "Slide text", sourcePath: file("deck.pptx"), slideNumber: 7, distanceScore: 0.5, ocr: true, ocrConfidence: 61.4, documentId: "d1", chunkIndex: 3 },
+        { content: "Elsewhere", sourcePath: "data/collections/other/x.md", distanceScore: 0.55 },
+        { content: "No location", distanceScore: 0.6 },
+      ],
+      timings: { totalMs: 5 },
+    } as RetrievalResult;
+    assert.deepEqual(searchResultForModel({ collection, k: 4, result, runtimeConfig }), {
+      collectionId: "handbook",
+      collectionDisplayName: "Handbook",
+      k: 4,
+      passages: [
+        { file: "sheets/offices.xlsx", location: "sheet Offices, rows 2-21", content: "Row text", distanceScore: 0.123, rerankScore: 0.988 },
+        { file: "deck.pptx", location: "slide 7", content: "Slide text", distanceScore: 0.5, ocr: true, ocrConfidence: 61 },
+        { file: "data/collections/other/x.md", content: "Elsewhere", distanceScore: 0.55 },
+        { file: null, content: "No location", distanceScore: 0.6 },
+      ],
+    });
+  });
+
+  it("names a folder collection's files inside its server folder", () => {
+    const folder = { id: "hr", displayName: "HR", sourceFolder: "hr" };
+    const result: RetrievalResult = { distanceScoreThreshold: 1, sources: [{ content: "t", sourcePath: "hr/policies/leave.pdf", distanceScore: 0.1 }] };
+    const shown = searchResultForModel({ collection: folder, k: 1, result, runtimeConfig: { ...runtimeConfig, sourceFoldersDir: path.resolve("/srv/folders") } });
+    assert.equal(shown.passages[0]!.file, "policies/leave.pdf");
+  });
+
+  it("says why nothing was found: the distance limit, the reranker, or nothing at all", () => {
+    const tooFar = searchResultForModel({
+      collection, k: 5, runtimeConfig,
+      result: { distanceScoreThreshold: 0.5, thresholdLeftOut: 4, nearestLeftOutDistance: 0.70004, sources: [] },
+    });
+    assert.deepEqual(tooFar, {
+      collectionId: "handbook", collectionDisplayName: "Handbook", k: 5, passages: [],
+      distanceScoreThreshold: 0.5, thresholdLeftOut: 4, nearestLeftOutDistance: 0.7,
+      note: "No passage was close enough: the collection's distance limit (0.5) left out 4, the nearest at 0.7.",
+    });
+
+    const reranked = searchResultForModel({
+      collection, k: 5, runtimeConfig,
+      result: { distanceScoreThreshold: 1, thresholdLeftOut: 0, sources: [], rerank: { applied: true, model: "m", candidates: 20, minScore: 0.5 } } as RetrievalResult,
+    });
+    assert.equal(reranked.note, "The collection's reranker found no passage relevant enough.");
+
+    // A test double may leave thresholdLeftOut out: then nothing was left out.
+    const none = searchResultForModel({ collection, k: 5, runtimeConfig, result: { distanceScoreThreshold: 1, sources: [] } });
+    assert.deepEqual([none.thresholdLeftOut, none.nearestLeftOutDistance, none.note], [0, undefined, "The collection returned no passage for this question."]);
+  });
+
+  it("with neighbouring passages, gives the context passages with the numbers of the best passage inside each", () => {
+    const result: RetrievalResult = {
+      distanceScoreThreshold: 1,
+      sources: [
+        { content: "c", sourcePath: file("a.md"), chunkIndex: 6, distanceScore: 0.2, rerankScore: 0.9, contextChunkStart: 4, contextChunkEnd: 7 },
+        { content: "b", sourcePath: file("a.md"), chunkIndex: 5, distanceScore: 0.3, rerankScore: 0.4, contextChunkStart: 4, contextChunkEnd: 7 },
+        { content: "x", sourcePath: file("b.pdf"), chunkIndex: 1, distanceScore: 0.5, pageNumber: 2, contextChunkStart: 0, contextChunkEnd: 2 },
+        // Same chunk index, other file: not inside the first context passage.
+        { content: "y", sourcePath: file("other.md"), chunkIndex: 5, distanceScore: 0.01 },
+      ],
+      context: [
+        { sourcePath: file("a.md"), section: "Leave", chunkStart: 4, chunkEnd: 7, content: "a b c d" },
+        { sourcePath: file("b.pdf"), pageNumber: 1, pageEnd: 2, chunkStart: 0, chunkEnd: 2, content: "w x z", ocr: true },
+        { sourcePath: file("other.md"), chunkStart: 5, chunkEnd: 5, content: "y" },
+        // No chunk numbers: matched by text.
+        { sourcePath: file("other.md"), content: "y and more" },
+      ],
+    };
+    assert.deepEqual(searchResultForModel({ collection, k: 4, result, runtimeConfig }).passages, [
+      { file: "a.md", location: "section Leave", content: "a b c d", distanceScore: 0.2, rerankScore: 0.9 },
+      { file: "b.pdf", location: "pages 1-2", content: "w x z", distanceScore: 0.5, ocr: true },
+      { file: "other.md", content: "y", distanceScore: 0.01 },
+      { file: "other.md", content: "y and more", distanceScore: 0.01 },
+    ]);
+  });
+
+  it("takes a found passage's scores into the context passage it was merged into, not a neighbouring one", () => {
+    // Chunk 6 is inside both ranges; it was merged into the second passage (contextChunkStart/End say so).
+    const result: RetrievalResult = {
+      distanceScoreThreshold: 1,
+      sources: [
+        { content: "six", sourcePath: file("a.md"), chunkIndex: 6, distanceScore: 0.1, contextChunkStart: 6, contextChunkEnd: 8 },
+        { content: "four", sourcePath: file("a.md"), chunkIndex: 4, distanceScore: 0.3, contextChunkStart: 3, contextChunkEnd: 7 },
+      ],
+      context: [
+        { sourcePath: file("a.md"), chunkStart: 6, chunkEnd: 8, content: "six seven eight" },
+        { sourcePath: file("a.md"), chunkStart: 3, chunkEnd: 7, content: "three four five six seven" },
+      ],
+    };
+    assert.deepEqual(searchResultForModel({ collection, k: 2, result, runtimeConfig }).passages.map((passage) => passage.distanceScore), [0.1, 0.3]);
+  });
+
+  it("uses the found passages when neighbouring passages added nothing", () => {
+    const result: RetrievalResult = { distanceScoreThreshold: 1, sources: [{ content: "only", sourcePath: file("a.md"), distanceScore: 0.1 }], context: [] };
+    assert.deepEqual(searchResultForModel({ collection, k: 1, result, runtimeConfig }).passages, [{ file: "a.md", content: "only", distanceScore: 0.1 }]);
+  });
+
+  it("leaves out lower-ranked passages beyond the text budget, and cuts only a first passage longer than all of it", () => {
+    const sources = ["aaaa", "bbbb", "cc", "d"].map((content, index) => ({ content, sourcePath: file("a.md"), distanceScore: index / 10 }));
+    const kept = searchResultForModel({ collection, k: 4, result: { distanceScoreThreshold: 1, sources }, runtimeConfig, maxTextChars: 9 });
+    assert.deepEqual(kept.passages.map((passage) => passage.content), ["aaaa", "bbbb"], "kept in rank order: the third would cross the budget");
+    assert.equal(kept.omittedPassages, 2);
+    assert.equal(kept.note, "2 lower-ranked passages were left out to keep the result small.");
+
+    const cut = searchResultForModel({ collection, k: 4, result: { distanceScoreThreshold: 1, sources }, runtimeConfig, maxTextChars: 3 });
+    assert.deepEqual(cut.passages, [{ file: "a.md", content: "aaa", distanceScore: 0, truncated: true }]);
+    assert.equal(cut.omittedPassages, 3);
+
+    const fits = searchResultForModel({ collection, k: 4, result: { distanceScoreThreshold: 1, sources }, runtimeConfig });
+    assert.deepEqual([fits.passages.length, fits.omittedPassages, fits.note], [4, undefined, undefined]);
+  });
+});
+
+describe("quotedAdminText", () => {
+  it("quotes an administrator's text on one line, bounded", () => {
+    assert.equal(quotedAdminText("Tax\nrulings\u2028 \"2025\"\u0007", 100), JSON.stringify('Tax rulings "2025"'));
+    assert.equal(quotedAdminText("abcdefghij", 5), JSON.stringify("abcd…"));
+    assert.equal(quotedAdminText("  ", 5), '""');
+  });
+});
+
+describe("toolError", () => {
+  it("gives the API's code with a fixed sentence and the request id; the audit row keeps the API's message", () => {
+    const failure = toolError(new HttpError(404, "COLLECTION_NOT_READY", "Collection has no active indexed version yet."), context);
+    assert.deepEqual(failure, {
+      code: "COLLECTION_NOT_READY",
+      statusCode: 404,
+      text: "COLLECTION_NOT_READY: The collection has no index yet, so it cannot be searched. Its owner must add documents and index it. (request id req-1)",
+      auditMessage: "Collection has no active indexed version yet.",
+    });
+  });
+
+  it("says when to try again for a passing overload", () => {
+    const busy = toolError(new RagQueryError("MODEL_BACKPRESSURE", "The server is busy.", 503, undefined, { retryAfterSeconds: 12 }), context);
+    assert.equal(busy.text, "MODEL_BACKPRESSURE: The server is busy. Try again in 12 seconds. (request id req-1)");
+    const indexing = toolError(new HttpError(503, "COLLECTION_INDEXING", "Indexing."), context);
+    assert.equal(indexing.text, "COLLECTION_INDEXING: The collection is being indexed for the first time and cannot be searched yet. Try again later. (request id req-1)");
+  });
+
+  it("never passes an error's own message to the model", () => {
+    const leaky = toolError(new RagQueryError("EMBEDDING_DIMENSION_MISMATCH", "Model bge-m3 at http://10.1.1.1 gives 1024 dimensions, phys_9 has 768.", 500), context);
+    assert.equal(leaky.text, "EMBEDDING_DIMENSION_MISMATCH: The collection's index does not fit its embedding model, so it cannot be searched. Its owner must re-index it. (request id req-1)");
+    const unknown = toolError(new HttpError(409, "COLLECTION_INDEX_ALREADY_RUNNING", "Job j1 runs on /data/x."), context);
+    assert.equal(unknown.text, "COLLECTION_INDEX_ALREADY_RUNNING: The search failed on the server. (request id req-1)");
+  });
+
+  it("keeps an internal error's own text out of the audit row too", () => {
+    const failure = toolError(new Error("ENOENT: /home/someone/data/registry.sqlite"), context);
+    assert.deepEqual(failure, {
+      code: "INTERNAL_ERROR",
+      statusCode: 500,
+      text: "INTERNAL_ERROR: The search failed on the server. (request id req-1)",
+      auditMessage: undefined,
+    });
+  });
+});
