@@ -27,6 +27,8 @@ For these changes, open an issue first and wait for a yes from the maintainer:
 
 This saves you from building something that cannot be merged.
 
+What happens after you open that issue: the maintainer answers it. When you offered a pull request in the issue, the answer is a yes or a no, with the guidance that goes with it — the design question to settle, the smaller change that would fit, or the reason it is not planned ([roadmap, Not planned](docs/roadmap.md#not-planned)). Then open the pull request.
+
 Read these before larger work:
 
 - [docs/roadmap.md](docs/roadmap.md): what is planned, and under "Not planned" what is left out on purpose.
@@ -49,13 +51,19 @@ Run these and fix what fails:
 - `npm run build:admin-css`, when you changed Tailwind classes in `admin/` (the built CSS is committed; CI fails when it is stale)
 - `npm run eval`, when you changed how files are read, chunked or retrieved. Run it before and after, and write both sets of numbers in the pull request.
 
+## The CHANGELOG entry
+
+A change users can see adds one entry of its own under `## Unreleased` in [CHANGELOG.md](CHANGELOG.md): a bullet that says what changed and, when updating needs something done, that too.
+
+Leave the summary paragraph at the top of `## Unreleased` as it is. The maintainer writes it when the version is cut ([RELEASING.md](RELEASING.md)), so two pull requests do not edit the same line and collide.
+
 ## Design principles
 
 These are decisions the project has made. They decide what fits RAGStation. A pull request that goes against one of them needs an issue and a yes from the maintainer first.
 
 ### What RAGStation is
 
-- **Retrieval first.** RAGStation finds the evidence in your documents (`/retrieve`). Answering with a chat model (`/query`) is optional. The chat model runs outside RAGStation, so its limits are stated honestly, never promised away.
+- **Retrieval first.** RAGStation finds the evidence in your documents (`/retrieve`). Answering with a chat model (`/query`) is optional. The chat model runs outside RAGStation — it is never bundled with, or run inside, the server — so its limits are stated honestly, never promised away. Why, and what does run inside: [roadmap, Not planned](docs/roadmap.md#not-planned).
 - **One server, one organisation.** The admin is the server's owner. Several organisations run several servers.
 - **No conversation history.** Each `/query` question is answered on its own and RAGStation stores no conversations. An app that needs follow-up questions keeps the conversation itself.
 - **A product others install.** Nothing depends on one machine: no absolute paths in the registry, no tests against a particular LLM server.
