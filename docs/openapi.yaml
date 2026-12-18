@@ -5991,12 +5991,12 @@ components:
             properties:
               id:
                 type: string
-                enum: [chat-widget, javascript, curl, powershell, python]
+                enum: [chat-widget, javascript, curl, powershell, python, mcp-claude-code, mcp-json]
               title:
                 type: string
               language:
                 type: string
-                enum: [html, javascript, bash, powershell, python]
+                enum: [html, javascript, bash, powershell, python, json]
               fileName:
                 type: string
               description:

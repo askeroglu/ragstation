@@ -1,7 +1,8 @@
 /**
  * Ready-to-use code that asks one collection through the public RAG API (/v1/rag), filled in with the server's
  * address, the collection and an access key: a chat widget for any web page, a JavaScript function, a curl command, a
- * PowerShell script and a Python function. Generated on the server (GET /v1/admin/collections/:id/snippets) so every client shows the same.
+ * PowerShell script, a Python function, and the setup of an AI assistant for the MCP server (a Claude Code command and
+ * an .mcp.json file). Generated on the server (GET /v1/admin/collections/:id/snippets) so every client shows the same.
  *
  * Every value put into code is escaped for its language. The collection name comes from operators, so these
  * escapes are a security boundary: a name must never break out of a string or a page element.
@@ -12,9 +13,9 @@ import type { Notice } from "../http/accessKeyText.js";
 export type SnippetMode = "query" | "retrieve";
 
 export type CollectionSnippet = {
-  id: "chat-widget" | "javascript" | "curl" | "powershell" | "python";
+  id: "chat-widget" | "javascript" | "curl" | "powershell" | "python" | "mcp-claude-code" | "mcp-json";
   title: string;
-  language: "html" | "javascript" | "bash" | "powershell" | "python";
+  language: "html" | "javascript" | "bash" | "powershell" | "python" | "json";
   /** A file name to save it as, when it is a whole file. */
   fileName?: string;
   /** What it does and where it works, for the chosen mode and key. */
@@ -80,9 +81,13 @@ export function psString(value: string): string {
   return `'${value.replace(/['\u2018\u2019\u201A\u201B]/g, (quote) => quote + quote)}'`;
 }
 
-/** A comment line's text: no line breaks, so a name cannot end the comment. */
+/**
+ * A comment line's text: no line break, so a name cannot end the comment, and no other control character, so a name
+ * cannot move a terminal's cursor when the line is pasted. Text that went through JSON.stringify first has none of
+ * them left to replace.
+ */
 function commentText(value: string): string {
-  return value.replace(/[\r\n\u2028\u2029]+/g, " ");
+  return value.replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, " ");
 }
 
 function endpoint(input: CollectionSnippetInput, mode: SnippetMode = input.mode): string {
@@ -540,6 +545,48 @@ ${printResult}
 `;
 }
 
+/**
+ * The name an AI assistant shows for the collection's MCP server: the collection's name in lower-case ASCII words
+ * joined by hyphens (Turkish and other accented letters without their marks), at most 40 characters, so it is a valid
+ * server name in every client and needs no quoting. "ragstation" when nothing of the name is left.
+ */
+export function mcpServerName(displayName: string): string {
+  const words = displayName
+    .replace(/ı/g, "i")
+    .replace(/İ/g, "I")
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return words.slice(0, 40).replace(/-+$/g, "") || "ragstation";
+}
+
+function mcpUrl(input: CollectionSnippetInput): string {
+  return `${input.baseUrl}/v1/rag/mcp`;
+}
+
+/** `claude mcp add` for Claude Code: the MCP server with the key's header, for this project or (with a flag) for every one. */
+function claudeCodeCommand(input: CollectionSnippetInput, key: string): string {
+  return `# ${commentText(input.displayName)}: search it from Claude Code (MCP)
+# It is added for you in this project; add --scope user to use it in every project.
+claude mcp add --transport http ${mcpServerName(input.displayName)} ${shellQuote(mcpUrl(input))} --header ${shellQuote(`Authorization: Bearer ${key}`)}
+`;
+}
+
+/** The same server in the mcpServers file format of Claude Code (.mcp.json) and other assistants. */
+function mcpJsonConfig(input: CollectionSnippetInput, key: string): string {
+  return `${JSON.stringify({
+    mcpServers: {
+      [mcpServerName(input.displayName)]: {
+        type: "http",
+        url: mcpUrl(input),
+        headers: { Authorization: `Bearer ${key}` },
+      },
+    },
+  }, null, 2)}\n`;
+}
+
 /** Text inside a Python docstring: no quotes or backslashes that could end or change it. */
 function pyDocText(value: string): string {
   return commentText(value).replace(/\\/g, "/").replace(/"/g, "'");
@@ -634,6 +681,31 @@ export function buildCollectionSnippets(input: CollectionSnippetInput): Collecti
       ),
       warnings: [],
       code: pythonFunction(input, key),
+    },
+    {
+      id: "mcp-claude-code",
+      title: "Claude Code (MCP)",
+      language: "bash",
+      description: sentence(
+        "For AI assistants: adds the collection to Claude Code as an MCP server, so the assistant searches it as a tool and cites the files it finds. Run it in a terminal (bash or zsh; PowerShell takes the same line), then start claude. The command needs the Claude Code command-line tool to be installed, and on Windows it should be run in PowerShell, since cmd.exe does not take the single quotes.",
+        "It searches the passages whatever the choice above, and it is not bound by the key's websites.",
+        "The key is kept in Claude Code's settings: whoever can read them can search the collection.",
+      ),
+      warnings: [],
+      code: claudeCodeCommand(input, key),
+    },
+    {
+      id: "mcp-json",
+      title: "MCP settings (.mcp.json)",
+      language: "json",
+      fileName: ".mcp.json",
+      description: sentence(
+        "For AI assistants: the same MCP server as a settings file. Save it as .mcp.json in a project for Claude Code, or copy the server into the MCP settings of Cursor, VS Code or another assistant that connects over HTTP with a header.",
+        "It searches the passages whatever the choice above, and it is not bound by the key's websites.",
+        "Do not commit a file with the key to a shared repository: whoever can read it can search the collection.",
+      ),
+      warnings: [],
+      code: mcpJsonConfig(input, key),
     },
   ];
 }

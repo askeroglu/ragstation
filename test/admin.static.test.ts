@@ -51,12 +51,16 @@ function layeredSelectors(css: string): string[] {
 }
 
 /** Every panel script (admin/js/**), joined, so the contract checks see the whole client. */
-async function readAdminScripts(): Promise<string> {
+/** Every panel script (admin/js/**) by path, so a check can name the file it failed in. */
+async function readAdminScriptFiles(): Promise<Array<{ file: string; source: string }>> {
   const root = path.resolve(process.cwd(), "admin", "js");
   const entries = await fs.readdir(root, { recursive: true });
   const files = entries.filter((entry) => entry.endsWith(".js")).sort();
-  const sources = await Promise.all(files.map((file) => fs.readFile(path.join(root, file), "utf8")));
-  return sources.join("\n");
+  return Promise.all(files.map(async (file) => ({ file: String(file), source: await fs.readFile(path.join(root, file), "utf8") })));
+}
+
+async function readAdminScripts(): Promise<string> {
+  return (await readAdminScriptFiles()).map((entry) => entry.source).join("\n");
 }
 
 describe("admin panel static contract", () => {
@@ -72,6 +76,12 @@ describe("admin panel static contract", () => {
     assert.ok(!js.includes("/rag/retrieve"));
     assert.ok(js.includes('rag: "/v1/rag"'));
     assert.ok(js.includes('admin: "/v1/admin"'));
+    // The bases in state.js are the only place a route path is spelled out: every other request is built from them,
+    // so a renamed route cannot leave a second copy of the old path behind in the panel.
+    const files = (await readAdminScriptFiles()).filter((entry) => entry.file !== "state.js");
+    const spelledOut = files.flatMap((entry) =>
+      [...entry.source.matchAll(/["'`]\/v1\/(rag|admin)\//g)].map(() => `${entry.file} spells a /v1/rag/… or /v1/admin/… path`));
+    assert.deepEqual(spelledOut, [], "the panel builds its URLs from API.rag and API.admin");
     assert.ok(!js.includes(".innerHTML"));
   });
 

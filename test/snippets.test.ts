@@ -17,7 +17,7 @@ import { DEFAULT_BUILTIN_EMBEDDING_MODEL } from "../src/embeddings/models.js";
 import { createAdminAuthService } from "../src/http/adminAuth.js";
 import type { RequestContext } from "../src/http/requestContext.js";
 import type { IndexJobRunner } from "../src/indexing/jobRunner.js";
-import { ACCESS_KEY_PLACEHOLDER, buildCollectionSnippets, psString, type CollectionSnippet } from "../src/snippets/collectionSnippets.js";
+import { ACCESS_KEY_PLACEHOLDER, buildCollectionSnippets, mcpServerName, psString, type CollectionSnippet } from "../src/snippets/collectionSnippets.js";
 
 const HOSTILE_NAME = "Docs \"</script><img src=x onerror=alert(1)>'$(touch x) `y`\n# next\\";
 const stubJobRunner = { start: () => {}, abort: async () => {}, drain: async () => {}, shutdown: async () => {} } as unknown as IndexJobRunner;
@@ -52,7 +52,7 @@ describe("generated code samples", () => {
   it("keeps a hostile collection name and key inside their strings in every language", () => {
     for (const mode of ["query", "retrieve"] as const) {
       const snippets = buildCollectionSnippets({ ...input, mode });
-      assert.deepEqual(snippets.map((s) => s.id), ["chat-widget", "javascript", "curl", "powershell", "python"]);
+      assert.deepEqual(snippets.map((s) => s.id), ["chat-widget", "javascript", "curl", "powershell", "python", "mcp-claude-code", "mcp-json"]);
 
       const html = snippet(snippets, "chat-widget");
       assert.equal(html.split("</script>").length, 2, "only the widget's own closing script tag");
@@ -89,7 +89,63 @@ describe("generated code samples", () => {
       assert.ok(powershell.includes(`[string]$Mode = '${mode}'`));
       assert.ok(!powershell.includes("\n# next"), "the name stays on its comment line");
       assert.equal(powershell.includes("$problem.code -eq 'CHAT_NOT_CONFIGURED'"), mode === "query");
+
+      // The MCP samples do not depend on the mode: an assistant always gets the passages.
+      const claudeCode = snippet(snippets, "mcp-claude-code");
+      assert.ok(claudeCode.includes(`claude mcp add --transport http docs-script-img-src-x-onerror-alert-1-to 'https://rag.example.com/v1/rag/mcp' --header 'Authorization: Bearer rsk_abc'\\''"</script>'`));
+      assert.ok(!claudeCode.includes("\n# next"), "the name stays on its comment line");
+      const mcpJson = JSON.parse(snippet(snippets, "mcp-json"));
+      assert.deepEqual(mcpJson, {
+        mcpServers: {
+          "docs-script-img-src-x-onerror-alert-1-to": {
+            type: "http",
+            url: "https://rag.example.com/v1/rag/mcp",
+            headers: { Authorization: "Bearer rsk_abc'\"</script>" },
+          },
+        },
+      });
     }
+  });
+
+  it("runs the Claude Code sample in bash as one command with the key as one argument", (t) => {
+    if (spawnSync("bash", ["-c", "exit 0"]).status !== 0) {
+      t.skip("no bash on this machine");
+      return;
+    }
+    const key = "rsk_x'$(touch pwned)`id`\\";
+    const command = snippet(buildCollectionSnippets({ ...input, accessKey: key, mode: "retrieve" }), "mcp-claude-code");
+    // A stand-in for claude that prints its arguments, one per line.
+    const run = spawnSync("bash", ["-c", `claude() { printf '%s\\n' "$@"; }\n${command}`], { encoding: "utf8" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.deepEqual(run.stdout.trimEnd().split("\n"), [
+      "mcp", "add", "--transport", "http", "docs-script-img-src-x-onerror-alert-1-to",
+      "https://rag.example.com/v1/rag/mcp", "--header", `Authorization: Bearer ${key}`,
+    ]);
+  });
+
+  it("lets no control character of a collection name reach any sample", () => {
+    // A collection name has no character rule (src/http/collectionSchemas.ts), so it can carry a NUL, an escape or a
+    // backspace. A sample is pasted into a terminal or an editor, so only a line break may reach it raw: the rest of
+    // the C0 range and the two Unicode line separators are escaped, in a comment and in a string alike.
+    const control = ["Docs", String.fromCharCode(0, 8, 27, 9, 13, 0x2028, 0x2029), "下一页"].join("");
+    for (const mode of ["query", "retrieve"] as const) {
+      for (const sample of buildCollectionSnippets({ ...input, displayName: control, mode })) {
+        const raw = [...sample.code].filter((character) => {
+          const code = character.codePointAt(0)!;
+          return code !== 10 && (code < 32 || code === 0x2028 || code === 0x2029);
+        });
+        assert.deepEqual(raw.map((c) => `U+${c.codePointAt(0)!.toString(16).toUpperCase()}`), [], `${sample.id} in ${mode}`);
+      }
+    }
+  });
+
+  it("names the MCP server after the collection, in plain ASCII", () => {
+    assert.equal(mcpServerName("Vergi Kararları İzmir"), "vergi-kararlari-izmir");
+    assert.equal(mcpServerName("Şirket Çalışma Kuralları (2025)"), "sirket-calisma-kurallari-2025");
+    assert.equal(mcpServerName("  ---  "), "ragstation");
+    assert.equal(mcpServerName("文档"), "ragstation");
+    const long = mcpServerName("a".repeat(39) + " b c");
+    assert.equal(long, "a".repeat(39), "at most 40 characters, no hyphen at the end");
   });
 
   it("quotes PowerShell strings, typographic single quotes too", () => {
@@ -134,9 +190,12 @@ describe("generated code samples", () => {
 
     // A key that allows no website: only the browser samples get a warning; curl and Python work.
     const none = describe("retrieve", []);
-    assert.deepEqual(none.map((s) => s.warnings.map((w) => w.code)), [["ACCESS_KEY_NO_ORIGINS"], ["ACCESS_KEY_NO_ORIGINS"], [], [], []]);
+    assert.deepEqual(none.map((s) => s.warnings.map((w) => w.code)), [["ACCESS_KEY_NO_ORIGINS"], ["ACCESS_KEY_NO_ORIGINS"], [], [], [], [], []]);
     assert.match(none[1].description, /web pages cannot use the key yet/);
-    assert.deepEqual(listed.map((s) => s.warnings.length), [0, 0, 0, 0, 0]);
+    assert.deepEqual(listed.map((s) => s.warnings.length), [0, 0, 0, 0, 0, 0, 0]);
+    // The assistant samples say they are not bound by websites, whatever the mode.
+    assert.match(listed[5].description, /not bound by the key's websites/);
+    assert.match(listed[6].description, /Do not commit a file with the key/);
   });
 
   it("writes PowerShell that PowerShell parses, with nothing injected (when PowerShell is installed)", (t) => {
@@ -258,7 +317,7 @@ describe("GET /v1/admin/collections/:id/snippets", () => {
     // It says where the public address is set: the admin panel's Settings.
     assert.match(result.body.warnings[1].message, /Change it in the admin panel: Settings > Apps & websites > Public address/);
     // The key allows no website: said with the browser samples only.
-    assert.deepEqual((result.body.snippets as CollectionSnippet[]).map((s) => s.warnings.map((w) => w.code).join()), ["ACCESS_KEY_NO_ORIGINS", "ACCESS_KEY_NO_ORIGINS", "", "", ""]);
+    assert.deepEqual((result.body.snippets as CollectionSnippet[]).map((s) => s.warnings.map((w) => w.code).join()), ["ACCESS_KEY_NO_ORIGINS", "ACCESS_KEY_NO_ORIGINS", "", "", "", "", ""]);
 
     const javascript = (result.body.snippets as CollectionSnippet[]).find((s) => s.id === "javascript")!.code;
     assert.ok(javascript.includes(key.key));

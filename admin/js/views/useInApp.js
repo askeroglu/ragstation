@@ -4,6 +4,7 @@ import { canAdminAction } from "../auth.js";
 import { confirmDialog } from "../dialog.js";
 import { clearNode, copyToClipboard, createButton, createEl, formatDateTime, setButtonLoading, showErrorToast, showToast } from "../dom.js";
 import { elements, state } from "../state.js";
+import { renderMcpTest, setupMcpTest } from "./mcpTest.js";
 
 // ---- "Use in your app" tab: a client of the access keys API and of the generated code (snippets) API ----
 
@@ -77,6 +78,7 @@ function renderAccessKeys() {
     clearNode(elements.useKeysList);
     keys.forEach((key) => elements.useKeysList.appendChild(renderKeyItem(key)));
     renderKeyChoice();
+    renderMcpTest(manage);
 }
 
 function renderKeyItem(key) {
@@ -283,4 +285,5 @@ export function setupUseInAppTab() {
         if (snippet) copyText(snippet.code, `${snippet.title} code copied.`);
     });
     elements.btnUseCodeDownload?.addEventListener("click", downloadSnippet);
+    setupMcpTest();
 }
