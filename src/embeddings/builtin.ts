@@ -12,6 +12,7 @@ import {
   type DocumentRequestOptions,
   type EmbeddingSchedulerStatus,
 } from "./scheduler.js";
+import { QueryEmbeddingCache, type QueryEmbeddingCacheStats } from "./queryCache.js";
 
 /**
  * In-process embeddings (transformers.js on CPU). The model is downloaded into cacheDir on first use and
@@ -308,6 +309,7 @@ export class BuiltinEmbeddings extends Embeddings {
   private readonly loader: BuiltinModelLoader;
   private readonly batchSize: number;
   private readonly loadOptions: BuiltinModelLoadOptions;
+  private readonly queryCache = new QueryEmbeddingCache();
 
   constructor(fields: { model: string; cacheDir: string; loader?: BuiltinModelLoader; batchSize?: number; threads?: number }) {
     super({});
@@ -369,12 +371,20 @@ export class BuiltinEmbeddings extends Embeddings {
     return this.scheduler().embedDocuments(documents.map((document) => builtinDocumentInput(this.spec, document)), options);
   }
 
+  /** What GET /v1/admin/runtime shows for this model's query cache: entries held, bytes and hits/misses. */
+  get queryCacheStats(): QueryEmbeddingCacheStats {
+    return this.queryCache.stats();
+  }
+
   /**
    * `hooks` (optional, used by retrieve/query to report their stage) say when the request has to wait (for the
    * model to load, for an indexing batch, for other searches) and when the model starts on it; `hooks.signal`
    * takes the query out of the queue.
    */
   async embedQuery(text: string, hooks: QueryEmbeddingHooks = {}): Promise<number[]> {
+    if (hooks.signal?.aborted) throw schedulerAbortError();
+    const cached = this.queryCache.get(text);
+    if (cached) return cached;
     let queueTimeout = hooks.queueTimeout;
     if (!isModelReady(this.spec, this.cacheDir)) {
       hooks.onWaiting?.("model_loading");
@@ -388,6 +398,9 @@ export class BuiltinEmbeddings extends Embeddings {
       onWaiting: hooks.onWaiting,
       onStart: hooks.onStart,
       queueTimeout,
+      // Not counted: this is the search above looking again, not a second search.
+      getCached: () => this.queryCache.peek(text),
+      onResolved: (vector) => this.queryCache.set(text, vector),
     });
   }
 }
