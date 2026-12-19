@@ -14,6 +14,8 @@ import { DEFAULT_BUILTIN_EMBEDDING_MODEL } from "../src/embeddings/models.js";
 import { HttpError } from "../src/http/errors.js";
 import { cleanupRetiredPhysicalCollections } from "../src/indexing/cleanup.js";
 import { runIndexJob } from "../src/indexing/jobs.js";
+import { buildPhysicalCollection } from "../src/indexing/buildPhysicalCollection.js";
+import { inProcessParser } from "../src/ingestion/parsingWorkerHost.js";
 import {
   createPreviousVectorStoreAdapter,
   previousVectorStoreAdapterFor,
@@ -23,7 +25,7 @@ import {
 import { createMemoryVectorStoreAdapter } from "../src/vectorStores/memory.js";
 import { createSwitchingVectorStoreAdapter, previousAdapterOf, withPreviousVectorStore } from "../src/vectorStores/switching.js";
 import type { VectorStoreAdapter } from "../src/vectorStores/types.js";
-import { makeTestRuntimeConfig } from "./helpers/collections.js";
+import { makeTestRuntimeConfig, writeCollectionFiles } from "./helpers/collections.js";
 
 /** GET on a running app; the body is JSON. */
 async function getJson(app: ReturnType<typeof createApp>, url: string): Promise<{ body: any }> {
@@ -128,6 +130,52 @@ describe("the switching adapter", () => {
     assert.equal((await adapter.deleteSourceChunks({ collectionName: "rag_old", sourcePath: "a.txt" })).chunkCount, 1);
     await adapter.deleteCollection({ name: "rag_old" });
     await assert.rejects(previous.assertReadable({ name: "rag_old" }));
+  });
+
+  it("drops an index version of unknown database in both databases, and reads it in the current one", async () => {
+    const current = memoryStore("pgvector");
+    const previous = memoryStore("chroma");
+    for (const store of [current, previous]) await store.createCollection({ name: "rag_orphan", distanceMetric: "l2" });
+    const adapter = createSwitchingVectorStoreAdapter({ current, previous, previousNames: [], unknownNames: ["rag_orphan"] });
+    assert.equal(adapter.holdsPrevious("rag_orphan"), false);
+    await adapter.deleteCollection({ name: "rag_orphan" });
+    await assert.rejects(current.assertReadable({ name: "rag_orphan" }));
+    await assert.rejects(previous.assertReadable({ name: "rag_orphan" }));
+    // Missing in either one is not an error.
+    await adapter.deleteCollection({ name: "rag_orphan" });
+  });
+
+  it("still drops an index version of unknown database in one database when the other fails, and reports the failure", async () => {
+    for (const failing of ["current", "previous"] as const) {
+      const down = new Error(`${failing} database is down`);
+      const current = memoryStore("pgvector");
+      const previous = memoryStore("chroma");
+      for (const store of [current, previous]) await store.createCollection({ name: "rag_orphan", distanceMetric: "l2" });
+      const broken = failing === "current" ? current : previous;
+      const working = failing === "current" ? previous : current;
+      broken.deleteCollection = async () => { throw down; };
+      const adapter = createSwitchingVectorStoreAdapter({ current, previous, previousNames: [], unknownNames: ["rag_orphan"] });
+
+      await assert.rejects(adapter.deleteCollection({ name: "rag_orphan" }), (error) => error === down);
+      // The drop in the other database was still made, and the failing one keeps its copy for the next sweep.
+      await assert.rejects(working.assertReadable({ name: "rag_orphan" }));
+      assert.deepEqual(await broken.assertReadable({ name: "rag_orphan" }), { count: 0 });
+    }
+  });
+
+  it("passes the registry's index versions of unknown database to the switching adapter", async () => {
+    const previous = memoryStore("chroma");
+    await previous.createCollection({ name: "rag_orphan", distanceMetric: "l2" });
+    const adapter = await withPreviousVectorStore({
+      current: memoryStore("pgvector"),
+      previous,
+      registry: {
+        listPhysicalCollectionNamesInStore: async () => [],
+        listPhysicalCollectionNamesOfUnknownStore: async () => ["rag_orphan"],
+      },
+    });
+    await adapter.deleteCollection({ name: "rag_orphan" });
+    await assert.rejects(previous.assertReadable({ name: "rag_orphan" }));
   });
 
   it("is the current adapter itself without a previous database", async () => {
@@ -265,6 +313,88 @@ describe("a server switching vector databases", () => {
     }
   });
 
+  /** A job with the real build (in-process parser, made-up vectors); returns the job and the texts it embedded. */
+  async function indexFiles(registry: SqliteRegistry, collection: RagCollection, adapter: VectorStoreAdapter) {
+    const embedded: string[] = [];
+    const queued = await registry.beginIndexJob(context, collection.id, { mode: "auto" });
+    const job = await runIndexJob({
+      registry,
+      jobId: queued.id,
+      runtimeConfig,
+      log: () => {},
+      vectorStoreAdapter: adapter,
+      deps: {
+        buildPhysicalCollection: (input) => buildPhysicalCollection({
+          ...input,
+          deps: {
+            ...input.deps,
+            parser: inProcessParser,
+            getEmbeddings: () => ({
+              embedDocuments: async (texts: string[]) => {
+                embedded.push(...texts);
+                return texts.map((text) => [text.length % 7 + 1, 1]);
+              },
+            }) as never,
+          },
+        }),
+      },
+    });
+    assert.equal(job.status, "succeeded", job.error);
+    return { job, embedded };
+  }
+
+  it("copies the unchanged files' chunks and vectors from the previous database instead of embedding them again", async () => {
+    const before = openRegistry("chroma");
+    const created = await before.createCollection(context, {
+      displayName: "Copied",
+      embeddingModel: DEFAULT_BUILTIN_EMBEDDING_MODEL,
+      distanceMetric: "l2",
+      chunkSize: 500,
+      chunkOverlap: 50,
+      retrievalK: 5,
+      retrievalDistanceThreshold: 1,
+    });
+    await writeCollectionFiles(runtimeConfig, created.id, { "cats.txt": "Cats sleep most of the day.", "dogs.txt": "Dogs like long walks." });
+    const first = await indexFiles(before, created, chroma);
+    assert.equal(first.job.mode, "full");
+    assert.equal(first.embedded.length, 2);
+    before.close?.();
+
+    const registry = openRegistry("pgvector", "chroma");
+    try {
+      await writeCollectionFiles(runtimeConfig, created.id, { "dogs.txt": "Dogs like long walks in the rain." });
+      const adapter = await withPreviousVectorStore({ current: pgvector, previous: chroma, registry });
+      const waiting = (await registry.getVisibleCollection(context, created.id))!;
+      const second = await indexFiles(registry, waiting, adapter);
+      // Incremental across the two databases: cats.txt copied from Chroma, only the changed dogs.txt embedded.
+      assert.equal(second.job.mode, "incremental");
+      assert.equal(second.job.fullReason ?? null, null);
+      assert.equal(second.job.reusedFileCount, 1);
+      assert.equal(second.embedded.length, 1);
+      assert.match(second.embedded[0]!, /rain/);
+      const moved = (await registry.getVisibleCollection(context, created.id))!;
+      assert.equal(moved.indexState?.activeSnapshot?.vectorStore, "pgvector");
+      const texts = (await pgvector.openIndexReader(moved.activePhysicalCollection!).listChunks()).length;
+      assert.equal(texts, 2);
+      const copied = await pgvector.chunksByIndexes({ collectionName: moved.activePhysicalCollection!, chunkIndexes: [0, 1] });
+      assert.deepEqual(copied.map((doc) => doc.pageContent.includes("Cats")).filter(Boolean).length, 1);
+    } finally {
+      registry.close?.();
+    }
+
+    // Without the previous database there is nothing to copy from: a full rebuild, as before.
+    const unswitched = openRegistry("qdrant");
+    try {
+      await writeCollectionFiles(runtimeConfig, created.id, { "cats.txt": "Cats sleep most of the day, again." });
+      const third = await indexFiles(unswitched, (await unswitched.getVisibleCollection(context, created.id))!, memoryStore("qdrant"));
+      assert.equal(third.job.mode, "full");
+      assert.equal(third.job.fullReason, "vector_store_changed");
+      assert.equal(third.embedded.length, 2);
+    } finally {
+      unswitched.close?.();
+    }
+  });
+
   it("reports the previous database as not reachable without blocking the server", async () => {
     const registry = openRegistry("pgvector", "chroma");
     try {
@@ -307,7 +437,7 @@ describe("a server switching vector databases", () => {
     }
   });
 
-  it("gives the index versions of an older registry the database of their collection's index", async () => {
+  it("gives an older registry's active index versions their collection's database, and leaves the others unknown", async () => {
     const tempDir = await mkdtemp(path.join(os.tmpdir(), "rag-switch-migrate-"));
     try {
       const dbPath = path.join(tempDir, "registry.sqlite");
@@ -342,7 +472,7 @@ describe("a server switching vector databases", () => {
       fresh.close?.();
       const old = new Database(dbPath);
       old.exec("ALTER TABLE physical_collections DROP COLUMN vector_store");
-      // A version of a collection without a snapshot that names a database: Chroma, the only one there was.
+      // A retired version recorded before the column: it may come from before an RAG_VECTOR_STORE change.
       old.prepare(`INSERT INTO physical_collections (name, tenant_id, collection_id, version, status, chroma_configuration_json, created_at)
         VALUES ('rag_legacy', 'default', ?, 'v0', 'delete_pending', '{}', '2026-01-01T00:00:00.000Z')`).run(collection.id);
       old.prepare("UPDATE collections SET indexed_snapshot_json = json_remove(indexed_snapshot_json, '$.vectorStore') WHERE id = ?").run(collection.id);
@@ -350,8 +480,12 @@ describe("a server switching vector databases", () => {
 
       const reopened = createSqliteCollectionRegistry({ dbPath, vectorStore: "qdrant" });
       try {
+        // The active index of a collection without a snapshot that names a database: Chroma, the only one there was.
         assert.equal((await reopened.getPhysicalCollection(running.targetPhysicalCollection))?.vectorStore, "chroma");
-        assert.equal((await reopened.getPhysicalCollection("rag_legacy"))?.vectorStore, "chroma");
+        // The retired one is not guessed from the collection's snapshot.
+        assert.equal((await reopened.getPhysicalCollection("rag_legacy"))?.vectorStore, undefined);
+        assert.deepEqual(await reopened.listPhysicalCollectionNamesInStore!("chroma"), [running.targetPhysicalCollection]);
+        assert.deepEqual(await reopened.listPhysicalCollectionNamesOfUnknownStore!(), ["rag_legacy"]);
       } finally {
         reopened.close?.();
       }
@@ -363,10 +497,17 @@ describe("a server switching vector databases", () => {
       again.close();
       const migrated = createSqliteCollectionRegistry({ dbPath, vectorStore: "qdrant" });
       try {
-        assert.deepEqual(
-          (await migrated.listPhysicalCollectionNamesInStore!("qdrant")).sort(),
-          [running.targetPhysicalCollection, "rag_legacy"].sort(),
-        );
+        assert.deepEqual(await migrated.listPhysicalCollectionNamesInStore!("qdrant"), [running.targetPhysicalCollection]);
+        assert.deepEqual(await migrated.listPhysicalCollectionNamesOfUnknownStore!(), ["rag_legacy"]);
+        // A version built from now on records the server's database.
+        await migrated.createPhysicalCollectionRecord({
+          name: "rag_new",
+          tenantId: "default",
+          collectionId: collection.id,
+          version: "v9",
+          storeConfiguration: {},
+        });
+        assert.equal((await migrated.getPhysicalCollection("rag_new"))?.vectorStore, "qdrant");
       } finally {
         migrated.close?.();
       }
