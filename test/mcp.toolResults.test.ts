@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
+import { Document } from "@langchain/core/documents";
 import path from "node:path";
 import { describe, it } from "node:test";
 import type { RagCollection } from "../src/collections/types.js";
+import type { CollectionFile } from "../src/documents/collectionFiles.js";
 import { HttpError } from "../src/http/errors.js";
-import { collectionFilePrefixes, collectionSummary, quotedAdminText, searchResultForModel, toolError } from "../src/mcp/toolResults.js";
+import { MAX_FILE_NAME_CHARS, MAX_LISTED_DOCUMENTS, MAX_PASSAGE_ID_CHARS, MAX_PASSAGE_RANGE_CHUNKS, MAX_READ_AROUND_CHUNKS, collectionFilePrefixes, collectionSummary, documentFileName, documentsResultForModel, parsePassageId, passageIdFor, quotedAdminText, readAroundForModel, searchResultForModel, toolError } from "../src/mcp/toolResults.js";
+import { buildNeighbourContext, NEIGHBOUR_WINDOW_MAX, neighbourChunkIndexes } from "../src/neighbours.js";
+import { MAX_RETRIEVAL_K } from "../src/config.js";
 import { RagQueryError, type RetrievalResult } from "../src/rag.js";
 
 /** How the MCP tools present a collection, a search result and an error to a language model. */
@@ -66,7 +70,8 @@ describe("searchResultForModel", () => {
       k: 4,
       passages: [
         { file: "sheets/offices.xlsx", location: "sheet Offices, rows 2-21", content: "Row text", distanceScore: 0.123, rerankScore: 0.988 },
-        { file: "deck.pptx", location: "slide 7", content: "Slide text", distanceScore: 0.5, ocr: true, ocrConfidence: 61 },
+        // Only the passage the index can locate (a chunk index) carries a passageId.
+        { file: "deck.pptx", location: "slide 7", passageId: passageIdFor(3, 3, "Slide text"), content: "Slide text", distanceScore: 0.5, ocr: true, ocrConfidence: 61 },
         { file: "data/collections/other/x.md", content: "Elsewhere", distanceScore: 0.55 },
         { file: null, content: "No location", distanceScore: 0.6 },
       ],
@@ -121,9 +126,10 @@ describe("searchResultForModel", () => {
       ],
     };
     assert.deepEqual(searchResultForModel({ collection, k: 4, result, runtimeConfig }).passages, [
-      { file: "a.md", location: "section Leave", content: "a b c d", distanceScore: 0.2, rerankScore: 0.9 },
-      { file: "b.pdf", location: "pages 1-2", content: "w x z", distanceScore: 0.5, ocr: true },
-      { file: "other.md", content: "y", distanceScore: 0.01 },
+      // A context passage is located by its chunk range, so it carries a passageId too; one without numbers has none.
+      { file: "a.md", location: "section Leave", passageId: passageIdFor(4, 7, "a b c d"), content: "a b c d", distanceScore: 0.2, rerankScore: 0.9 },
+      { file: "b.pdf", location: "pages 1-2", passageId: passageIdFor(0, 2, "w x z"), content: "w x z", distanceScore: 0.5, ocr: true },
+      { file: "other.md", passageId: passageIdFor(5, 5, "y"), content: "y", distanceScore: 0.01 },
       { file: "other.md", content: "y and more", distanceScore: 0.01 },
     ]);
   });
@@ -165,6 +171,220 @@ describe("searchResultForModel", () => {
   });
 });
 
+describe("passageId and readAroundForModel", () => {
+  const chunk = (chunkIndex: number, sourcePath: string, content: string, metadata: Record<string, unknown> = {}) =>
+    new Document({ pageContent: content, metadata: { sourcePath, chunkIndex, ...metadata } });
+  /** The id's parts for a passage of `content` over chunks `start`..`end`: what a search issues and a read verifies. */
+  const anchor = (start: number, end: number, content: string) => parsePassageId(passageIdFor(start, end, content))!;
+  const fileA = file("a.md");
+  // One file, chunks 0-4 ("c0".."c4"): the index a read-around runs against.
+  const aChunks = [0, 1, 2, 3, 4].map((index) => chunk(index, fileA, `c${index}`));
+
+  it("issues a deterministic id per passage and takes it back in parts", () => {
+    const id = passageIdFor(2, 4, "some text");
+    assert.equal(id, passageIdFor(2, 4, "some text"), "the same passage: the same id");
+    assert.notEqual(id, passageIdFor(2, 4, "other text"), "another text: another id (the fingerprint binds it)");
+    const parts = parsePassageId(id);
+    assert.ok(parts);
+    assert.equal(parts.start, 2);
+    assert.equal(parts.end, 4);
+    assert.match(parts.hash, /^[0-9a-f]{16}$/);
+  });
+
+  it("rejects an id a search did not issue", () => {
+    assert.equal(parsePassageId("not an issued id"), null);
+    const forged = (payload: unknown) => Buffer.from(JSON.stringify(payload)).toString("base64url");
+    assert.equal(parsePassageId(forged({ s: -1, e: 0, h: "0123456789abcdef" })), null, "a negative chunk index");
+    assert.equal(parsePassageId(forged({ s: 3, e: 1, h: "0123456789abcdef" })), null, "an end before the start");
+    assert.equal(parsePassageId(forged({ s: 1, e: 1, h: "abc" })), null, "a fingerprint of the wrong shape");
+    assert.equal(parsePassageId(forged([1, 2])), null, "not an object");
+  });
+
+  it("refuses a forged id whose range is wider than any a search can issue, before any work", () => {
+    // The id is a caller's input: its range decides how many chunk indexes the read builds, so a forged wide one
+    // must be refused like an unknown id (the same null, so the same PASSAGE_NOT_FOUND), never read from.
+    const forged = (payload: unknown) => Buffer.from(JSON.stringify(payload)).toString("base64url");
+    assert.equal(parsePassageId(forged({ s: 0, e: 50_000_000, h: "0123456789abcdef" })), null, "the check's forged id");
+    assert.equal(parsePassageId(forged({ s: 0, e: 1_000_000_000, h: "0123456789abcdef" })), null, "a wider one");
+    assert.equal(parsePassageId(forged({ s: 0, e: Number.MAX_SAFE_INTEGER, h: "0123456789abcdef" })), null, "the largest one");
+    assert.equal(parsePassageId(forged({ s: 2 ** 53, e: 2 ** 53, h: "0123456789abcdef" })), null, "an index past the safe integers, where counting up by one does not end");
+    // The widest range a real passage can have is accepted, and one chunk more is not: the bound is the real one.
+    assert.ok(parsePassageId(passageIdFor(0, MAX_PASSAGE_RANGE_CHUNKS - 1, "a whole file")), "the widest real range parses");
+    assert.equal(parsePassageId(passageIdFor(0, MAX_PASSAGE_RANGE_CHUNKS, "one chunk too wide")), null);
+    // An id longer than any the server issues is refused without decoding it.
+    assert.equal(parsePassageId(passageIdFor(0, 0, "x").padEnd(MAX_PASSAGE_ID_CHARS + 1, "=")), null);
+    assert.ok(parsePassageId(passageIdFor(0, 0, "x")), "and a real id of its own length parses");
+  });
+
+  it("reads the widest passage a search can issue, the one the bound is set for", () => {
+    // The bound exists so no real id is refused. The widest block the real neighbour code makes is MAX_RETRIEVAL_K
+    // found passages of one file at the widest gap that bridges them, with NEIGHBOUR_WINDOW_MAX on each end (the
+    // derivation in test/neighbours.test.ts); its id must parse and read, not answer PASSAGE_NOT_FOUND.
+    const gap = 2 * NEIGHBOUR_WINDOW_MAX + 1;
+    const found = Array.from({ length: MAX_RETRIEVAL_K }, (_, rank) => ({
+      sourcePath: fileA, chunkIndex: 100 + rank * gap, content: `chunk ${100 + rank * gap} of the handbook`,
+    }));
+    const built = buildNeighbourContext({
+      found,
+      neighbours: neighbourChunkIndexes(found, NEIGHBOUR_WINDOW_MAX).map((chunkIndex) => ({ sourcePath: fileA, chunkIndex, content: `chunk ${chunkIndex} of the handbook` })),
+      window: NEIGHBOUR_WINDOW_MAX,
+      remainingChars: null,
+    });
+    const index = built.blockRanges.findIndex((range) => range !== null && range.end - range.start + 1 === MAX_PASSAGE_RANGE_CHUNKS);
+    assert.ok(index >= 0, "the real code makes a block as wide as the bound");
+    const range = built.blockRanges[index]!;
+    // The server's own steps for that id: the read builds one chunk index per chunk of the range plus the sides.
+    const chunks = [];
+    for (let chunkIndex = range.start - MAX_READ_AROUND_CHUNKS; chunkIndex <= range.end + MAX_READ_AROUND_CHUNKS; chunkIndex += 1) {
+      chunks.push(chunk(chunkIndex, fileA, `chunk ${chunkIndex} of the handbook`));
+    }
+    const outcome = readAroundForModel({ collection, runtimeConfig, passage: parsePassageId(passageIdFor(range.start, range.end, built.blocks[index]!.content))!, chunks, before: MAX_READ_AROUND_CHUNKS, after: MAX_READ_AROUND_CHUNKS });
+    assert.ok(outcome.ok, "the widest real passage reads");
+    assert.ok(outcome.ok && outcome.result.file === "a.md");
+  });
+
+  it("reads before only, after only, and both, each in file order", () => {
+    const base = { collection, runtimeConfig, chunks: aChunks };
+    const both = readAroundForModel({ ...base, passage: anchor(2, 2, "c2"), before: 2, after: 1 });
+    assert.ok(both.ok);
+    assert.deepEqual(both.result, {
+      collectionId: "handbook",
+      file: "a.md",
+      before: [{ content: "c0" }, { content: "c1" }],
+      after: [{ content: "c3" }],
+    });
+    const beforeOnly = readAroundForModel({ ...base, passage: anchor(2, 2, "c2"), before: 1, after: 0 });
+    assert.deepEqual([beforeOnly.ok && beforeOnly.result.before, beforeOnly.ok && beforeOnly.result.after], [[{ content: "c1" }], []]);
+    const afterOnly = readAroundForModel({ ...base, passage: anchor(2, 2, "c2"), before: 0, after: 2 });
+    assert.deepEqual([afterOnly.ok && afterOnly.result.before, afterOnly.ok && afterOnly.result.after], [[], [{ content: "c3" }, { content: "c4" }]]);
+  });
+
+  it("reads around a merged context passage: its whole chunk range, not one chunk of it", () => {
+    // A context passage of chunks 1 and 2: the search merges them (the overlap written once), the read goes
+    // beyond the run, so the join the search made is what the fingerprint binds.
+    const shown = readAroundForModel({ collection, runtimeConfig, passage: anchor(1, 2, "c1\nc2"), chunks: aChunks, before: 1, after: 1 });
+    assert.ok(shown.ok);
+    assert.deepEqual(shown.result.before, [{ content: "c0" }]);
+    assert.deepEqual(shown.result.after, [{ content: "c3" }]);
+  });
+
+  it("reads less at the file's start and end, and says so when there is nothing to read", () => {
+    const base = { collection, runtimeConfig, chunks: aChunks };
+    const start = readAroundForModel({ ...base, passage: anchor(0, 0, "c0"), before: 2, after: 1 });
+    assert.ok(start.ok);
+    assert.deepEqual([start.result.before, start.result.after, start.result.note], [[], [{ content: "c1" }], undefined]);
+    const end = readAroundForModel({ ...base, passage: anchor(4, 4, "c4"), before: 1, after: 3 });
+    assert.ok(end.ok);
+    assert.deepEqual([end.result.before, end.result.after, end.result.note], [[{ content: "c3" }], [], undefined]);
+    const alone = readAroundForModel({ collection, runtimeConfig, passage: anchor(0, 0, "c0"), chunks: [aChunks[0]!], before: 1, after: 1 });
+    assert.ok(alone.ok);
+    assert.deepEqual([alone.result.before, alone.result.after], [[], []]);
+    assert.match(alone.result.note!, /No passage was found before or after it in the file; the passage may sit at the file's start or end\./);
+  });
+
+  it("reads the passage's file only: a neighbouring index of another file is never returned", () => {
+    // a.md holds chunks 2 and 3, b.md chunks 0 and 1: around a.md's chunk 2 there is nothing before it in its
+    // file (the indexes before it belong to b.md), and b.md's texts never appear.
+    const mixed = [chunk(0, file("b.md"), "b0"), chunk(1, file("b.md"), "b1"), chunk(2, fileA, "c2"), chunk(3, fileA, "c3")];
+    const shown = readAroundForModel({ collection, runtimeConfig, passage: anchor(2, 2, "c2"), chunks: mixed, before: 2, after: 1 });
+    assert.ok(shown.ok);
+    assert.deepEqual(shown.result.before, []);
+    assert.deepEqual(shown.result.after, [{ content: "c3" }]);
+    assert.ok(!JSON.stringify(shown.result).includes("b0"), "the other file's chunks are not in the result");
+  });
+
+  it("answers not-found when the anchor does not verify: missing, stale, another collection's, or split", () => {
+    const base = { collection, runtimeConfig, chunks: aChunks, before: 1, after: 1 };
+    // The index holds no such chunk (the file changed, the index moved): not found, never a guess.
+    assert.equal(readAroundForModel({ ...base, passage: anchor(9, 9, "c9") }).ok, false);
+    // The text changed under the id (a re-index re-cut the file): not found.
+    assert.equal(readAroundForModel({ ...base, passage: anchor(2, 2, "the old text of chunk 2") }).ok, false);
+    // An id from another collection: its fingerprint does not match this collection's chunk at that index.
+    const foreign = parsePassageId(passageIdFor(0, 0, "the other collection's secret passage"))!;
+    assert.equal(readAroundForModel({ ...base, passage: foreign }).ok, false);
+    // The anchor's range spans two files: not one passage of one file, not found.
+    const split = [chunk(1, fileA, "c1"), chunk(2, file("b.md"), "b2")];
+    assert.equal(readAroundForModel({ ...base, passage: anchor(1, 2, "c1\nb2"), chunks: split }).ok, false);
+    // A damaged id: not found.
+    assert.equal(readAroundForModel({ ...base, passage: { start: -1, end: 0, hash: "x" } }).ok, false);
+  });
+
+  it("spends the text budget nearest first, leaves the rest out whole, and counts them", () => {
+    assert.equal(MAX_READ_AROUND_CHUNKS, 10, "the bound the tool's schema enforces");
+    const chunks = [
+      chunk(1, fileA, "before1"), chunk(2, fileA, "before2"), chunk(3, fileA, "before3"),
+      chunk(4, fileA, "anchor"),
+      chunk(5, fileA, "after1"), chunk(6, fileA, "after2"),
+    ];
+    // A budget of 14 characters: the two nearest before it fit (7 + 7), the third and both after it do not.
+    const shown = readAroundForModel({ collection, runtimeConfig, passage: anchor(4, 4, "anchor"), chunks, before: 3, after: 2, maxTextChars: 14 });
+    assert.ok(shown.ok);
+    assert.deepEqual(shown.result.before, [{ content: "before2" }, { content: "before3" }], "in file order, whole texts");
+    assert.deepEqual(shown.result.after, []);
+    assert.equal(shown.result.omittedBefore, 1);
+    assert.equal(shown.result.omittedAfter, 2);
+    assert.equal(shown.result.note, "1 more passage was left out before it to keep the result small. 2 more passages were left out after it to keep the result small.");
+  });
+
+  it("carries the location and the OCR mark of a neighbour, as the search's passages do", () => {
+    const chunks = [
+      chunk(1, fileA, "c1", { pageNumber: 2 }),
+      chunk(2, fileA, "c2"),
+      chunk(3, fileA, "c3", { ocr: true, ocrConfidence: 61.4 }),
+    ];
+    const shown = readAroundForModel({ collection, runtimeConfig, passage: anchor(2, 2, "c2"), chunks, before: 1, after: 1 });
+    assert.ok(shown.ok);
+    assert.deepEqual(shown.result.before, [{ location: "page 2", content: "c1" }]);
+    assert.deepEqual(shown.result.after, [{ content: "c3", ocr: true, ocrConfidence: 61 }]);
+  });
+});
+
+describe("documentsResultForModel", () => {
+  const doc = (name: string, extra: Partial<CollectionFile> = {}): CollectionFile => ({
+    name, sizeBytes: 10, modifiedAt: "2026-12-19T00:00:00.000Z", supported: true, ocrNeed: null, ...extra,
+  });
+
+  it("gives the documents sorted by file name, each with the four fields and nothing else", () => {
+    const shown = documentsResultForModel({ collectionId: "handbook", files: [doc("policies/leave.md"), doc("handbook.pdf")] });
+    assert.deepEqual(shown, {
+      collectionId: "handbook",
+      fileCount: 2,
+      documents: [
+        { file: "handbook.pdf", sizeBytes: 10, modifiedAt: "2026-12-19T00:00:00.000Z", ocrNeed: null },
+        { file: "policies/leave.md", sizeBytes: 10, modifiedAt: "2026-12-19T00:00:00.000Z", ocrNeed: null },
+      ],
+    }, "no absolute path, no supported flag: the handler lists only what the indexer reads");
+  });
+
+  it("folds a file name to one line and bounds it, as the setup samples fold the texts they quote", () => {
+    // A folder collection's names carry no rule of their own: quotes stay data, but control characters and the two
+    // line separators cannot break the name into lines, and a name cannot grow past the upload limit.
+    assert.equal(documentFileName('a"b\nc\u0000d\u2028e'), 'a"b c d e');
+    const long = documentFileName("x".repeat(300));
+    assert.equal(long.length, MAX_FILE_NAME_CHARS);
+    assert.ok(long.endsWith("…"), "cut with an ellipsis");
+    const shown = documentsResultForModel({ collectionId: "c", files: [doc("tab\there.md")] });
+    assert.equal(shown.documents[0]!.file, "tab here.md", "and the result folds it too");
+  });
+
+  it("leaves out documents beyond the bound and counts them, as the search result does with its text budget", () => {
+    assert.equal(MAX_LISTED_DOCUMENTS, 200);
+    const files = ["a", "b", "c", "d"].map((name) => doc(`${name}.md`));
+    const shown = documentsResultForModel({ collectionId: "c", files, maxDocuments: 2 });
+    assert.deepEqual(shown.documents.map((entry) => entry.file), ["a.md", "b.md"], "sorted, the first two");
+    assert.equal(shown.fileCount, 4, "the total beyond the bound");
+    assert.equal(shown.omittedDocuments, 2);
+    assert.equal(shown.note, "2 more documents were left out to keep the result small; the list is sorted by file name.");
+  });
+
+  it("says when the collection holds no documents, and passes the OCR knowledge through", () => {
+    const empty = documentsResultForModel({ collectionId: "c", files: [] });
+    assert.deepEqual(empty, { collectionId: "c", fileCount: 0, documents: [], note: "The collection holds no documents yet." });
+    const shown = documentsResultForModel({ collectionId: "c", files: [doc("scan.png", { ocrNeed: "image_file" })] });
+    assert.equal(shown.documents[0]!.ocrNeed, "image_file");
+  });
+});
+
 describe("quotedAdminText", () => {
   it("quotes an administrator's text on one line, bounded", () => {
     assert.equal(quotedAdminText("Tax\nrulings\u2028 \"2025\"\u0007", 100), JSON.stringify('Tax rulings "2025"'));
@@ -196,6 +416,34 @@ describe("toolError", () => {
     assert.equal(leaky.text, "EMBEDDING_DIMENSION_MISMATCH: The collection's index does not fit its embedding model, so it cannot be searched. Its owner must re-index it. (request id req-1)");
     const unknown = toolError(new HttpError(409, "COLLECTION_INDEX_ALREADY_RUNNING", "Job j1 runs on /data/x."), context);
     assert.equal(unknown.text, "COLLECTION_INDEX_ALREADY_RUNNING: The search failed on the server. (request id req-1)");
+  });
+
+  it("names what failed in the fallback sentence for a tool that is not a search", () => {
+    const failure = toolError(new Error("ENOENT: no such file"), context, "document list");
+    assert.equal(failure.text, "INTERNAL_ERROR: The document list failed on the server. (request id req-1)");
+    assert.equal(toolError(new Error("collection list read failed"), context, "collection list").text, "INTERNAL_ERROR: The collection list failed on the server. (request id req-1)");
+    assert.equal(toolError(new Error("ENOENT"), context).text, "INTERNAL_ERROR: The search failed on the server. (request id req-1)", "and the search keeps its own wording");
+  });
+
+  it("words the codes a non-search tool shares with the search for that tool, not the search's", () => {
+    // The shared table is the search's; the document list and the read answer the codes they share with it in
+    // their own words (TOOL_ERROR_TEXT_BY_TOOL), so no sentence tells them they cannot search.
+    const documents = toolError(new HttpError(404, "COLLECTION_NOT_FOUND", "The key's collection cannot be read."), context, "document list");
+    assert.equal(documents.text, "COLLECTION_NOT_FOUND: This access key cannot list that collection's documents, or it does not exist. (request id req-1)");
+    const notFound = toolError(new HttpError(404, "COLLECTION_NOT_FOUND", "Collection not found"), context, "passage read");
+    assert.equal(notFound.text, "COLLECTION_NOT_FOUND: This access key cannot read that collection's passages, or it does not exist. (request id req-1)");
+    const forbidden = toolError(new HttpError(403, "COLLECTION_FORBIDDEN", "Collection access forbidden"), context, "passage read");
+    assert.equal(forbidden.text, "COLLECTION_FORBIDDEN: This access key cannot read that collection's passages, or it does not exist. (request id req-1)");
+    const notReady = toolError(new HttpError(404, "COLLECTION_NOT_READY", "Collection has no active indexed version yet."), context, "passage read");
+    assert.equal(notReady.text, "COLLECTION_NOT_READY: The collection has no index yet, so there are no passages to read around. Its owner must add documents and index it. (request id req-1)");
+    const indexing = toolError(new HttpError(503, "COLLECTION_INDEXING", "Indexing."), context, "passage read");
+    assert.equal(indexing.text, "COLLECTION_INDEXING: The collection is being indexed for the first time and has no passages to read around yet. Try again later. (request id req-1)");
+    // A code the read does not word for itself keeps the shared sentence (already neutral), and the search keeps
+    // its own wording for all of them (pinned above).
+    assert.equal(toolError(new HttpError(503, "COLLECTION_STORAGE_INCONSISTENT", "lost"), context, "passage read").text,
+      "COLLECTION_STORAGE_INCONSISTENT: The collection's index cannot be read right now. Try again later. (request id req-1)");
+    assert.equal(toolError(new HttpError(404, "COLLECTION_NOT_READY", "Collection has no active indexed version yet."), context).text,
+      "COLLECTION_NOT_READY: The collection has no index yet, so it cannot be searched. Its owner must add documents and index it. (request id req-1)");
   });
 
   it("keeps an internal error's own text out of the audit row too", () => {
