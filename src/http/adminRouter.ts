@@ -102,6 +102,7 @@ import { appVersion } from "../version.js";
 import { prepareRerankModel, rerankModelState } from "../reranking/builtinReranker.js";
 import { loadCollectionSystemPrompt, loadDefaultSystemPrompt, storedSystemPrompt } from "../systemPrompts.js";
 import { processStats } from "../observability/processStats.js";
+import { AUDIT_CHANNELS } from "../observability/auditChannels.js";
 import { emitOperationalLog, OPERATIONAL_LOG_STATUSES, type OperationalLogStatus } from "../observability/logger.js";
 import { isActiveJob, summarizeJobProgress, type IndexJobProgressSummary } from "../indexing/jobProgress.js";
 
@@ -371,6 +372,13 @@ export function createAdminRouter(deps: AppDependencies, runtimeConfig: Resolved
       throw new HttpError(400, "INVALID_REQUEST_BODY", "Invalid audit log answered filter. Use true or false.");
     }
 
+    const channels = normalizeStringList(query.channel);
+    const unknownChannel = channels.find((channel) => !(AUDIT_CHANNELS as readonly string[]).includes(channel));
+    if (unknownChannel !== undefined) {
+      throw new HttpError(400, "INVALID_REQUEST_BODY",
+        `Invalid audit log channel: ${unknownChannel}. Use ${AUDIT_CHANNELS.join(", ")}.`);
+    }
+
     if (limit !== undefined && (!Number.isFinite(limit) || !Number.isInteger(limit) || limit <= 0)) {
       throw new HttpError(400, "INVALID_REQUEST_BODY", "Invalid audit log limit.");
     }
@@ -381,6 +389,7 @@ export function createAdminRouter(deps: AppDependencies, runtimeConfig: Resolved
       // Another tenant's key id matches nothing: every audit query is scoped by the tenant.
       accessKeyId: accessKeyIds.length > 0 ? accessKeyIds : undefined,
       status: statuses.length > 0 ? statuses : undefined,
+      channel: channels.length > 0 ? channels : undefined,
       answered: answeredRaw.length === 1 ? answeredRaw[0] === "true" : undefined,
       cursor: cursor || undefined,
       limit,
@@ -1192,28 +1201,6 @@ export function createAdminRouter(deps: AppDependencies, runtimeConfig: Resolved
       const accessKeys = await listAuditAccessKeys.call(deps.registry, context);
       res.setHeader("Cache-Control", "no-store");
       res.json({ accessKeys });
-    } catch (error) {
-      next(error);
-    }
-  });
-
-  router.get("/audit-log/mcp-usage", requireRegistry, async (req, res, next) => {
-    try {
-      const context = res.locals.requestContext as RequestContext;
-      const listAuditMcpUsage = deps.registry!.listAuditMcpUsage;
-      if (!listAuditMcpUsage) {
-        throw new HttpError(500, "INTERNAL_ERROR", "Audit log persistence is not available");
-      }
-      const collectionIds = normalizeStringList((req.query as Record<string, unknown>).collectionId);
-      for (const collectionId of collectionIds) {
-        await requireVisibleCollection(context, collectionId);
-      }
-      const mcpUsage = await listAuditMcpUsage.call(deps.registry, context, {
-        collectionId: collectionIds.length > 0 ? collectionIds : undefined,
-      });
-      res.setHeader("Cache-Control", "no-store");
-      // The counts cover the rows still kept, so the answer says how long a row is kept (null: forever).
-      res.json({ mcpUsage, logRetentionDays: runtimeConfig.logRetentionDays ?? null });
     } catch (error) {
       next(error);
     }

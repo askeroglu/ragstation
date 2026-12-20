@@ -110,6 +110,7 @@ Other things managed in the panel, each with its own API:
 - **Users** and the sign-in: [admin_auth.md](./admin_auth.md).
 - **Embedding services** and **Chat services**: the connections to an embedding or chat API (Ollama, OpenAI, ...), with their API keys. Added at runtime, stored per tenant, no restart. The built-in model needs no service. Which service and model answer `/query` is chosen under **Chat services**.
 - **Use in your app**: access keys and code samples for a collection.
+- **AI assistants**: the same collection's setup for an AI assistant over the [MCP server](./user_api_endpoints.md#mcp-server-post-v1ragmcp) — the one access key the tab works with, the connection details, the setup prompt and a test of the server. What a key did over MCP is in the **Audit log** view.
 
 API keys of services are stored in the registry, never returned by the API and redacted from errors.
 

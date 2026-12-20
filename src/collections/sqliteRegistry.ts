@@ -16,6 +16,7 @@ import {
 import { normalizeOcrLanguages } from "../ocr/settings.js";
 import type { OcrNeedReason } from "../ingestion/ocrNeed.js";
 import { BUILTIN_EMBEDDING_SERVICE_ID } from "../embeddings/models.js";
+import { auditChannelCondition, auditChannelOf } from "../observability/auditChannels.js";
 import type { OperationalLogEvent } from "../observability/logger.js";
 import { AdminUserError, type AdminRole, type AdminUser, type AdminUserStore } from "../admin/users.js";
 import type { ServerSettingsStore, StoredSetting } from "../settings.js";
@@ -31,7 +32,6 @@ import type {
   AccessKey,
   AuditAccessKey,
   AuditLogRecord,
-  AuditMcpUsage,
   CreateAccessKeyInput,
   UpdateAccessKeyPatch,
   BeginIndexJobInput,
@@ -48,7 +48,6 @@ import type {
   UpdateServiceConnectionPatch,
   ListAuditLogInput,
   ListAuditLogResult,
-  ListAuditMcpUsageInput,
   FullReindexReason,
   IndexJob,
   IndexJobMode,
@@ -1673,51 +1672,6 @@ class SqliteCollectionRegistry implements CollectionRegistry, AdminUserStore, Se
       .sort((left, right) => (left.name ?? left.id).localeCompare(right.name ?? right.id));
   }
 
-  async listAuditMcpUsage(context: RequestContext, filters: ListAuditMcpUsageInput = {}): Promise<AuditMcpUsage[]> {
-    const where: string[] = ["tenant_id = @tenantId", "access_key_id IS NOT NULL"];
-    const params: Record<string, unknown> = { tenantId: context.tenantId };
-    addInFilter(where, params, "collection_id", "mcpCollection", filters.collectionId);
-    // This key's MCP use, and nothing else. Two writers reach POST /v1/rag/mcp: the server's own tools mark their
-    // row with details.transport, while the rate limiter's refusal of an MCP request has no transport (the request
-    // log has no operation for the endpoint), so its path tells it. A key's retrieve and query rows are not these.
-    where.push(`(json_extract(details_json, '$.transport') = 'mcp'
-      OR (error_code = 'RATE_LIMIT_EXCEEDED' AND json_extract(details_json, '$.path') = '/v1/rag/mcp'))`);
-    const rows = this.db.prepare(`
-      SELECT used.access_key_id AS accessKeyId, keys.name AS currentName, used.calls, used.succeeded, used.failed,
-        used.refused, used.firstKeptAt, used.lastUsedAt,
-        -- Only a deleted key needs its last logged name.
-        CASE WHEN keys.name IS NULL THEN
-          (SELECT json_extract(named.details_json, '$.accessKeyName') FROM operational_logs named
-            WHERE named.tenant_id = @tenantId AND named.access_key_id = used.access_key_id
-              AND json_extract(named.details_json, '$.accessKeyName') IS NOT NULL
-            ORDER BY named.id DESC LIMIT 1)
-        END AS loggedName
-      FROM (
-        SELECT access_key_id, COUNT(*) AS calls,
-          SUM(CASE WHEN status = 'succeeded' THEN 1 ELSE 0 END) AS succeeded,
-          SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed,
-          SUM(CASE WHEN status = 'rejected' THEN 1 ELSE 0 END) AS refused,
-          MIN(timestamp) AS firstKeptAt, MAX(timestamp) AS lastUsedAt
-        FROM operational_logs
-        WHERE ${where.join(" AND ")}
-        GROUP BY access_key_id
-      ) AS used
-      LEFT JOIN access_keys AS keys ON keys.id = used.access_key_id AND keys.tenant_id = @tenantId
-      ORDER BY used.lastUsedAt DESC
-    `).all(params) as Array<{ accessKeyId: string; currentName: string | null; calls: number; succeeded: number; failed: number; refused: number; firstKeptAt: string; lastUsedAt: string; loggedName: unknown }>;
-    return rows.map((row) => ({
-      accessKeyId: row.accessKeyId,
-      name: row.currentName ?? (typeof row.loggedName === "string" ? row.loggedName : null),
-      deleted: row.currentName === null,
-      calls: numberOrZero(row.calls),
-      succeeded: numberOrZero(row.succeeded),
-      failed: numberOrZero(row.failed),
-      refused: numberOrZero(row.refused),
-      firstKeptAt: row.firstKeptAt,
-      lastUsedAt: row.lastUsedAt,
-    }));
-  }
-
   async listAuditLog(context: RequestContext, filters: ListAuditLogInput = {}): Promise<ListAuditLogResult> {
     const limit = clampInteger(filters.limit ?? 50, 1, 100);
     const where: string[] = ["tenant_id = @tenantId"];
@@ -1735,6 +1689,10 @@ class SqliteCollectionRegistry implements CollectionRegistry, AdminUserStore, Se
       where.push("json_extract(details_json, '$.answered') = @answered");
       params.answered = filters.answered ? 1 : 0;
     }
+    // Where a public request came from: the rule of src/observability/auditChannels.ts, said in SQL over the same
+    // details_json. One row is in one channel, so several channels are the rows of any of them.
+    const channelConditions = (filters.channel ?? []).map(auditChannelCondition);
+    if (channelConditions.length > 0) where.push(`(${channelConditions.join(" OR ")})`);
 
     if (filters.cursor) {
       const cursor = decodeOperationalLogCursor(filters.cursor);
@@ -3414,6 +3372,7 @@ function mapPhysicalCollectionRow(row: PhysicalCollectionRow): PhysicalCollectio
 }
 
 function mapOperationalLogRow(row: OperationalLogRow): AuditLogRecord {
+  const details = parseJsonRecord(row.details_json) ?? undefined;
   return {
     timestamp: row.timestamp,
     collectionId: row.collection_id ?? undefined,
@@ -3425,10 +3384,12 @@ function mapOperationalLogRow(row: OperationalLogRow): AuditLogRecord {
     physicalCollection: row.physical_collection ?? undefined,
     errorCode: row.error_code ?? undefined,
     message: row.message ?? undefined,
-    details: parseJsonRecord(row.details_json) ?? undefined,
+    details,
     latencyMs: row.latency_ms ?? undefined,
     accessKeyId: row.access_key_id ?? undefined,
     clientIp: row.client_ip ?? undefined,
+    // Read from the row's own details on every answer, never stored: the same rule the `channel` filter runs in SQL.
+    channel: auditChannelOf(details) ?? undefined,
   };
 }
 

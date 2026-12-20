@@ -1,13 +1,16 @@
-import { adminAccessKeyUrl, adminAuditMcpUsageUrl, adminCollectionAccessKeysUrl, adminCollectionSnippetsUrl, adminMutationRequest, apiRequest, normalizeError } from "../api.js";
+import { adminAccessKeyUrl, adminCollectionAccessKeysUrl, adminCollectionSnippetsUrl, adminMutationRequest, apiRequest } from "../api.js";
 import { settingValues } from "./settings.js";
 import { canAdminAction } from "../auth.js";
 import { confirmDialog } from "../dialog.js";
-import { clearNode, copyToClipboard, createBadge, createButton, createEl, formatDateTime, getStatusColor, setButtonLoading, showErrorToast, showToast } from "../dom.js";
+import { clearNode, copyToClipboard, createButton, createEl, formatDateTime, setButtonLoading, showErrorToast, showToast } from "../dom.js";
 import { elements, state } from "../state.js";
 import { renderMcpSetup, setupMcpSetup } from "./mcpSetup.js";
-import { renderMcpTest, setupMcpTest } from "./mcpTest.js";
+import { renderMcpTest, resetMcpConnection, setupMcpTest } from "./mcpTest.js";
 
-// ---- "Use in your app" tab: a client of the access keys API and of the generated code (snippets) API ----
+// ---- The two tabs that read the access keys and the generated code: "Use in your app" (the app and website code)
+// and "AI assistants" (everything about the collection's MCP server). Both are a client of the same two APIs: the
+// collection's access keys and the server's generated samples (GET .../collections/:id/snippets), which say which of
+// their samples is for an app and which is for an AI assistant (`audience`), so the panel keeps no list of ids.
 
 const SNIPPET_LABEL_FALLBACK = "Code";
 
@@ -19,8 +22,16 @@ function emptyUseInAppState(collectionId = null) {
     // mode "": the server's default (a written answer when a chat LLM is ready, else the passages).
     return {
         collectionId, keys: [], keysWarnings: [], snippets: null, keyId: "", kind: state.useInApp?.kind || "chat-widget", mode: "",
-        mcpUsage: [], mcpUsageRetention: null, mcpUsageError: null,
+        mcpSnippets: null, mcpKeyId: "",
     };
+}
+
+/**
+ * The key a tab works with once the collection's keys are known: the picked one while it still exists, else the
+ * newest. A collection with one key picks it by itself, and one with none leaves the picker empty.
+ */
+function pickedKeyId(keys, current) {
+    return keys.some((key) => key.id === current) ? current : (keys.at(-1)?.id || "");
 }
 
 /** The key with its middle hidden, so a screen share does not show it whole. */
@@ -39,23 +50,39 @@ function renderList(listElement, items) {
     listElement.classList.toggle("hidden", items.length === 0);
 }
 
-/** Loads the tab for the open collection: its keys (admins), then the code. */
-export async function loadUseInAppTab() {
+/** Starts the two tabs on the open collection: an empty state for another one, and the key form closed. */
+function openCollection() {
     const collection = state.selectedCollection;
-    if (!collection) return;
+    if (!collection) return false;
     if (state.useInApp.collectionId !== collection.id) {
         state.useInApp = emptyUseInAppState(collection.id);
         hideKeyForm();
     }
+    return true;
+}
+
+/** "Use in your app": the collection's keys and the code an app or a website runs. Nothing of the AI assistants tab. */
+export async function loadUseInAppTab() {
+    if (!openCollection()) return;
     const manage = canManageKeys();
     // Only admins see keys; the code's warnings tell everyone else what to do (from the API).
     elements.useKeysSection?.classList.toggle("hidden", !manage);
     elements.btnUseKeyNew?.classList.toggle("hidden", !manage);
     if (manage) await loadAccessKeys();
-    else renderAccessKeys();
-    // The MCP use of each key comes from the audit log, shown on the key it counts (admins only, like the keys).
-    if (manage) await loadMcpUsage();
+    else renderKeysAndMcp();
     await loadSnippets();
+}
+
+/**
+ * "AI assistants": the same keys, for the one picker at the top of the tab, then the two MCP samples of the picked
+ * one. It loads nothing the Use in your app tab shows, and vice versa: switching tabs loads what that tab shows.
+ */
+export async function loadAssistantsTab() {
+    if (!openCollection()) return;
+    const manage = canManageKeys();
+    if (manage) await loadAccessKeys();
+    else renderKeysAndMcp();
+    await loadMcpSnippets();
 }
 
 async function loadAccessKeys() {
@@ -65,86 +92,58 @@ async function loadAccessKeys() {
         if (state.useInApp.collectionId !== collectionId) return;
         state.useInApp.keys = Array.isArray(data?.accessKeys) ? data.accessKeys : [];
         state.useInApp.keysWarnings = Array.isArray(data?.warnings) ? data.warnings : [];
-        // Keep the chosen key if it still exists; otherwise the newest one goes into the code.
-        if (!state.useInApp.keys.some((key) => key.id === state.useInApp.keyId)) {
-            state.useInApp.keyId = state.useInApp.keys.at(-1)?.id || "";
+        // Both tabs keep their own picked key, by the same rule; a deleted one falls back to the newest.
+        state.useInApp.keyId = pickedKeyId(state.useInApp.keys, state.useInApp.keyId);
+        const picked = state.useInApp.mcpKeyId;
+        state.useInApp.mcpKeyId = pickedKeyId(state.useInApp.keys, picked);
+        if (picked !== state.useInApp.mcpKeyId) {
+            // The AI assistants tab works with another key now: the tools it listed were the old key's, and the
+            // samples of a key that is gone must not stay in the state to be drawn by anything.
+            resetMcpConnection();
+            state.useInApp.mcpSnippets = null;
+            renderMcpSetup(canManageKeys());
         }
     } catch (error) {
         if (state.useInApp.collectionId !== collectionId) return;
         state.useInApp.keys = [];
         showErrorToast(error, "Could not load the access keys");
     }
-    renderAccessKeys();
+    renderKeysAndMcp();
 }
 
 /**
- * How each of the collection's keys is used over MCP (GET /v1/admin/audit-log/mcp-usage). The numbers are the
- * server's, counted from the audit rows it still keeps; a key with no MCP call is simply not in the answer.
+ * The AI assistants tab with no key to work with — a collection that has none, or a user who may not read one. The
+ * picker is out of the way, the note says what is missing and where it comes from, and the MCP test's buttons stay
+ * on the screen looking disabled (mcpTest.js) instead of offering a connection that cannot be made.
  */
-async function loadMcpUsage() {
-    const collectionId = state.useInApp.collectionId;
-    try {
-        const data = await apiRequest(adminAuditMcpUsageUrl(collectionId));
-        if (state.useInApp.collectionId !== collectionId) return;
-        state.useInApp.mcpUsage = Array.isArray(data?.mcpUsage) ? data.mcpUsage : [];
-        state.useInApp.mcpUsageRetention = Number.isFinite(data?.logRetentionDays) ? data.logRetentionDays : null;
-        state.useInApp.mcpUsageError = null;
-    } catch (error) {
-        if (state.useInApp.collectionId !== collectionId) return;
-        state.useInApp.mcpUsage = [];
-        state.useInApp.mcpUsageRetention = null;
-        state.useInApp.mcpUsageError = normalizeError(error);
-        showErrorToast(error, "Could not load the MCP use");
-    }
-    renderAccessKeys();
-}
-
-/** The keys' MCP use, by key id (the answer holds one entry per key with at least one MCP call). */
-function mcpUsageByKey() {
-    return new Map((state.useInApp.mcpUsage || []).map((entry) => [entry?.accessKeyId, entry]));
-}
-
-/** What the counts cover, in one line: the log keeps its rows for `logRetentionDays`, or for ever. */
-function renderMcpUsageNote() {
-    const note = elements.useMcpUsageNote;
+function renderNoKeyState(manage) {
+    const note = elements.useMcpNoKeyNote;
     if (!note) return;
-    const { mcpUsage, mcpUsageRetention, mcpUsageError } = state.useInApp;
-    const text = mcpUsageError || mcpUsage.length === 0 ? null
-        : Number.isFinite(mcpUsageRetention)
-            ? `MCP use is counted from the audit rows this server still keeps: entries older than ${mcpUsageRetention} day${mcpUsageRetention === 1 ? "" : "s"} are deleted daily.`
-            : "MCP use is counted from every audit row; this server keeps them for ever.";
-    note.textContent = text || "";
-    note.classList.toggle("hidden", !text);
+    const withoutKey = !manage || state.useInApp.keys.length === 0;
+    elements.useMcpKeySection?.classList.toggle("hidden", withoutKey);
+    note.classList.toggle("hidden", !withoutKey);
+    if (withoutKey) {
+        elements.useMcpNoKeyText.textContent = manage
+            ? "This collection has no access key, and an AI assistant cannot connect without one."
+            : "An AI assistant connects with an access key. Only an admin can see or create one, so ask an admin for a key for this collection.";
+        elements.linkUseMcpCreateKey?.classList.toggle("hidden", !manage);
+    }
 }
 
-/** One line on a key's card: its MCP calls and how they went, or that the key has none. Null when unknown. */
-function renderMcpUsage(key) {
-    if (state.useInApp.mcpUsageError) return null;
-    const usage = mcpUsageByKey().get(key.id);
-    const line = createEl("div", "flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500");
-    if (!usage) {
-        line.appendChild(createEl("span", "italic", "No MCP call yet"));
-        return line;
-    }
-    line.appendChild(createEl("span", "", `${usage.calls} MCP call${usage.calls === 1 ? "" : "s"}`));
-    if (usage.succeeded > 0) line.appendChild(createBadge(`${usage.succeeded} worked`, getStatusColor("succeeded")));
-    if (usage.failed > 0) line.appendChild(createBadge(`${usage.failed} failed`, getStatusColor("failed")));
-    // Amber, not the rose of a failure: a refusal is the key's limit, not a broken call, and the two badges sit on
-    // one line and have to be told apart (the panel's amber is its "not an error, but look" tone).
-    if (usage.refused > 0) line.appendChild(createBadge(`${usage.refused} refused`, getStatusColor("warn")));
-    line.appendChild(createEl("span", "", `last ${formatDateTime(usage.lastUsedAt)}`));
-    return line;
+/** Everything drawn from the collection's keys: their cards, the AI assistants tab's picker, samples and test. */
+function renderKeysAndMcp() {
+    renderAccessKeys();
+    renderMcpTest(canManageKeys());
+    renderNoKeyState(canManageKeys());
 }
 
 function renderAccessKeys() {
     const { keys, keysWarnings } = state.useInApp;
     const manage = canManageKeys();
     renderList(elements.useKeysWarnings, manage ? messagesOf(keysWarnings) : []);
-    renderMcpUsageNote();
     clearNode(elements.useKeysList);
     keys.forEach((key) => elements.useKeysList.appendChild(renderKeyItem(key)));
     renderKeyChoice();
-    renderMcpTest(manage);
 }
 
 function renderKeyItem(key) {
@@ -168,9 +167,6 @@ function renderKeyItem(key) {
     messagesOf(key.warnings).forEach((message) => keyWarnings.appendChild(createEl("li", "", message)));
     if (keyWarnings.childElementCount > 0) item.appendChild(keyWarnings);
     item.appendChild(createEl("p", "text-xs text-slate-500", key.lastUsedAt ? `Last used ${formatDateTime(key.lastUsedAt)}` : "Not used yet"));
-    // What this key's AI assistant does over MCP, counted from the audit rows the server still keeps.
-    const mcpUsage = renderMcpUsage(key);
-    if (mcpUsage) item.appendChild(mcpUsage);
     return item;
 }
 
@@ -213,8 +209,9 @@ export async function saveAccessKey(event) {
         hideKeyForm();
         const keyWarnings = Array.isArray(data?.accessKey?.warnings) ? data.accessKey.warnings : [];
         showToast(keyId ? "Access key saved." : "Access key created. The code below now uses it.", "success", keyWarnings.length ? { issues: keyWarnings } : {});
-        await loadAccessKeys();
-        await loadSnippets();
+        // The keys and the code again. A key is created and deleted in this tab, and the AI
+        // assistants tab loads what it shows when it is opened (its samples of a key that is gone are dropped above).
+        await loadUseInAppTab();
     } catch (error) {
         showErrorToast(error, "Could not save the access key");
     } finally {
@@ -234,8 +231,9 @@ async function deleteAccessKey(key) {
         await adminMutationRequest(adminAccessKeyUrl(key.id), { method: "DELETE" });
         if (state.useInApp.keyId === key.id) state.useInApp.keyId = "";
         showToast("Access key deleted.", "success");
-        await loadAccessKeys();
-        await loadSnippets();
+        // The keys and the code again. A key is created and deleted in this tab, and the AI
+        // assistants tab loads what it shows when it is opened (its samples of a key that is gone are dropped above).
+        await loadUseInAppTab();
     } catch (error) {
         showErrorToast(error, "Could not delete the access key");
     }
@@ -273,8 +271,39 @@ async function loadSnippets() {
     renderSnippets();
 }
 
+/**
+ * The AI assistants tab's own answer: the two samples of the key its picker holds (no mode: they are not a search).
+ * With no key the answer is not asked for at all: the server would fill the samples with a YOUR_ACCESS_KEY
+ * placeholder, which is text the user must not copy into an assistant.
+ */
+async function loadMcpSnippets() {
+    const { collectionId, mcpKeyId } = state.useInApp;
+    if (!collectionId) return;
+    if (!canManageKeys() || !mcpKeyId) {
+        state.useInApp.mcpSnippets = null;
+        renderMcpSetup(canManageKeys());
+        return;
+    }
+    const current = () => state.useInApp.collectionId === collectionId && state.useInApp.mcpKeyId === mcpKeyId;
+    try {
+        const data = await apiRequest(adminCollectionSnippetsUrl(collectionId, mcpKeyId || undefined));
+        if (!current()) return;
+        state.useInApp.mcpSnippets = data;
+    } catch (error) {
+        if (!current()) return;
+        state.useInApp.mcpSnippets = null;
+        showErrorToast(error, "Could not load the MCP setup");
+    }
+    renderMcpSetup(canManageKeys());
+}
+
+/** The samples an app or a website runs: the AI assistant's samples belong to the AI assistants tab, not to this picker. */
+function appSnippets(data) {
+    return (data?.snippets || []).filter((snippet) => snippet.audience === "app");
+}
+
 function selectedSnippet() {
-    const snippets = state.useInApp.snippets?.snippets || [];
+    const snippets = appSnippets(state.useInApp.snippets);
     return snippets.find((snippet) => snippet.id === state.useInApp.kind) || snippets[0] || null;
 }
 
@@ -282,7 +311,7 @@ function renderSnippets() {
     const data = state.useInApp.snippets;
     const kindSelect = elements.useCodeKind;
     clearNode(kindSelect);
-    (data?.snippets || []).forEach((snippet) => {
+    appSnippets(data).forEach((snippet) => {
         const option = createEl("option", "", snippet.title || SNIPPET_LABEL_FALLBACK);
         option.value = snippet.id;
         kindSelect.appendChild(option);
@@ -298,8 +327,6 @@ function renderSnippets() {
     elements.btnUseCodeCopy.disabled = !snippet;
     elements.btnUseCodeDownload.classList.toggle("hidden", !snippet?.fileName);
     if (snippet?.fileName) elements.btnUseCodeDownload.textContent = `Download ${snippet.fileName}`;
-    // The MCP connection details and the setup prompt are samples of the same answer, shown above the MCP test.
-    renderMcpSetup(canManageKeys());
 }
 
 /** Written answer (query) or passages only (retrieve); a written answer needs the tenant's chat LLM. */
@@ -350,6 +377,17 @@ export function setupUseInAppTab() {
     elements.useCodeKind?.addEventListener("change", () => {
         state.useInApp.kind = elements.useCodeKind.value;
         renderSnippets();
+    });
+    // The no-key note sends the user to the tab where a key is created, through its own tab button.
+    elements.linkUseMcpCreateKey?.addEventListener("click", (event) => {
+        event.preventDefault();
+        elements.useTabBtn?.click();
+    });
+    // The AI assistants tab's picker: the two setup samples carry this key and the test signs in with it.
+    elements.useMcpKey?.addEventListener("change", () => {
+        state.useInApp.mcpKeyId = elements.useMcpKey.value;
+        resetMcpConnection();
+        loadMcpSnippets();
     });
     elements.btnUseCodeCopy?.addEventListener("click", () => {
         const snippet = selectedSnippet();

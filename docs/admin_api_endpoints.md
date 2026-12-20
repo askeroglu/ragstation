@@ -747,6 +747,7 @@ Supported query params:
 - `operation`
 - `accessKeyId`
 - `status` (`started`, `succeeded`, `failed`, `rejected`, `skipped` or `cancelled`; anything else is `400 INVALID_REQUEST_BODY`)
+- `channel` (`mcp`, `website` or `app`; anything else is `400 INVALID_REQUEST_BODY`)
 - `limit`
 - `cursor`
 
@@ -764,6 +765,7 @@ Example response:
       "physicalCollection": "rag_default_col-123_20260701t112000_000z",
       "latencyMs": 1840,
       "accessKeyId": "key_abc",
+      "channel": "website",
       "details": {
         "method": "POST",
         "path": "/v1/rag/collections/col_123/query",
@@ -792,7 +794,7 @@ Example response:
 
 Notes:
 
-- `collectionId`, `operation`, `accessKeyId` and `status` are optional filters; each can be supplied multiple times for an OR filter over exact matches. An `accessKeyId` of another tenant matches nothing (no error).
+- `collectionId`, `operation`, `accessKeyId`, `status` and `channel` are optional filters; each can be supplied multiple times for an OR filter over exact matches. An `accessKeyId` of another tenant matches nothing (no error).
 - `answered=false` lists the questions the documents could not answer (`answered=true` the answered ones); rows that are not queries match neither.
 - Recorded operations include `collection_create`, `collection_update`, `delete` (collection), `document_upload`, `document_delete`, `reindex`, `job_cancel`, `job_delete`, `job_delete_batch`, `access_key_create`, `access_key_update`, `access_key_delete`, `user_create`, `user_update`, `user_delete`, `password_change`, `admin_setup`, `settings_update`, `embedding_service_create`, `embedding_service_update`, `embedding_service_delete`, `chat_service_create`, `chat_service_update`, `chat_service_delete`, `chat_settings_update`, `chat_settings_reset`, `chat_system_prompt_update`, `chat_system_prompt_reset`, `query` and `retrieve`, plus index job events (`index_job`) and the security events below. Reading a job (`GET /v1/admin/jobs/:jobId` and `/events`) is not recorded. `GET /v1/admin/audit-log/operations` lists the ones in the tenant's log.
 - When `collectionId` is provided, the route applies the same tenant visibility checks as other collection-scoped admin endpoints, one collection at a time.
@@ -818,6 +820,10 @@ Notes:
 - A client that disconnects before the end gives a row with status `failed`, `499`, `errorCode: CLIENT_CLOSED_REQUEST` and `cause: client_closed`.
 - `question`: only with the setting `auditQuestionText` (off by default: personal data), the first 500 characters. Answers are never kept.
 
+**Where the request came from.** Every row answers `channel`: `mcp` when the request went to the MCP server (`details.path: "/v1/rag/mcp"`, however it ended), `website` for another public request that carried an `Origin` (a page, in a browser), and `app` for a public request with no `Origin` (a backend, a script, curl, an assistant that is not a page). A row that is not a public request — the panel's own calls, the index jobs, the sign-ins — has `channel: null` and matches no `channel` filter. Nothing new is stored to answer it: the server reads `details.path`, `details.tool` and `details.origin`, the fields the rows already carry. The `channel` query parameter takes the same three names (repeatable, an OR filter) and answers `400 INVALID_REQUEST_BODY` for anything else. The admin panel shows the channel as a badge next to the key in the Source column, with the origin under it when there is one, and its filter picks channels alongside the other filters.
+
+**Rows of the MCP server.** Every tool call of `POST /v1/rag/mcp` writes its own row (the request log has no operation for that path), with the key's `collectionId` and `accessKeyId` and `details.transport: "mcp"` plus `details.tool` — the tool's name — so the row says which tool was called: `operation: "retrieve"` for `ragstation_search` and `ragstation_read_around`, and `operation: "read"` for `ragstation_list_collections` and `ragstation_list_documents` (a listing finds no passages, and `read` is what the rate limiter writes for this endpoint, so one operation filter finds them together). The protocol's own requests (`initialize`, `tools/list`) write none. The request the key's rate limit turned away is written by the rate limiter, with no transport and no tool (no call was made) and `details.path: "/v1/rag/mcp"`, so the rows of one endpoint can be found with the `operation`, `accessKeyId` and `channel` filters of [`GET /v1/admin/audit-log`](#get-v1adminaudit-log). The admin panel shows `details.tool` under the operation's name in its Audit log table, as the server writes it. Rows older than this version hold what the versions that wrote them wrote: `v0.14.0` and `v0.15.0` wrote one row for the search and the read-around and none for the two listing tools, and every MCP row they wrote carries `details.transport`, `details.tool` and `details.path`, so it reads as an MCP call of that tool and as channel `mcp` all the same.
+
 **Rate-limit rows.** A `429` is one row with status `rejected` and `errorCode: RATE_LIMIT_EXCEEDED`, with `details.rateLimitKey`, `limit`, `resetAt` and `retryAfterMs`. At most one row a minute per rate-limit bucket; `details.suppressed` says how many were left out since the last row (limits: [operations.md](./operations.md#logs-and-timings)).
 
 **Security events.**
@@ -841,38 +847,6 @@ The distinct operation names in the tenant's audit log, sorted, for an operation
 ### `GET /v1/admin/audit-log/access-keys`
 
 The access keys that appear in the tenant's audit log, for an access key filter: `{ "accessKeys": [{ "id": "key_abc", "name": "Help site", "collectionId": "col_123", "deleted": false }] }`. `name` is the key's current name, or for a deleted key (`deleted: true`, `collectionId: null`) the last name the log recorded. Capability: `read`. Returns `Cache-Control: no-store`.
-
-### `GET /v1/admin/audit-log/mcp-usage`
-
-How each access key is used over MCP (`POST /v1/rag/mcp`), counted from the audit rows, so an admin can see who reaches a collection through an AI assistant and whether it works for them. Every number is one of the key's rows at that endpoint: the tool calls the server ran, and the requests its rate limit turned away.
-
-```json
-{
-  "mcpUsage": [
-    {
-      "accessKeyId": "ak_0f3c1d5e7a9b2c41",
-      "name": "Help site",
-      "deleted": false,
-      "calls": 42,
-      "succeeded": 38,
-      "failed": 3,
-      "refused": 1,
-      "firstKeptAt": "2026-11-30T09:12:44.018Z",
-      "lastUsedAt": "2026-12-19T08:03:10.772Z"
-    }
-  ],
-  "logRetentionDays": 30
-}
-```
-
-- **What counts.** Two writers reach the endpoint, and both count: a tool call, marked `details.transport: "mcp"`, and the request the key's rate limit turned away, which the rate limiter writes for itself with no transport and `details.path: "/v1/rag/mcp"` (`RATE_LIMIT_EXCEEDED`, status `rejected`) — the request log has no operation for the endpoint, so no other row exists for it. So `calls` is every kept row of the key there and `succeeded + failed + refused` is it. A key's ordinary `retrieve` and `query` calls are not in these numbers, and neither are the requests the access layer refused before the tools (`ACCESS_KEY_REQUIRED`, `ACCESS_KEY_INVALID`, `ACCESS_KEY_ORIGIN_NOT_ALLOWED`): those rows carry no collection for an MCP request, so they would change the answer with the `collectionId` filter; `GET /v1/admin/audit-log` shows them. The entry lists the keys of the tenant's log, newest last used first.
-- Only the two MCP tools that search write a row (`ragstation_search`, `ragstation_read_around`), like every other MCP call; a key whose assistant only listed the collections or the documents does not appear, and neither does one whose handshake and tool list are all it did (`initialize` and `tools/list` write no row).
-- **These counts are over the audit rows the server still keeps, not all-time.** `logRetentionDays` is the *Keep log entries* setting ([configuration.md](./configuration.md#everything-else-the-admin-panel); rows older than it are deleted daily, `null` = kept for ever), and `firstKeptAt` is the oldest row of that key still there, not the day it was first used. Read `failed` and `refused` against `calls` to see whether the assistant is getting answers.
-- **`refused` is a lower bound.** The flood guard writes at most one rate-limit row a minute per key (its address 20 times and everyone 300 times, with `details.suppressed` on the row that is written); the left-out ones are not added to the number, because those counts are shared with the key's other requests and other tenants' — see [operations.md](./operations.md#logs-and-timings).
-- `name` is the key's current name, or for a deleted key (`deleted: true`, whose rows are still counted) the last name the log recorded.
-- Query params: `collectionId` (repeatable), checked with the same tenant visibility rules as [`GET /v1/admin/audit-log`](#get-v1adminaudit-log). Capability: `read`, like the other audit routes — it adds nothing the raw rows do not already give (no question text, no address, no user). Returns `Cache-Control: no-store`.
-
-The panel shows it in the collection's **Use in your app** tab, next to each access key.
 
 ### `POST /v1/admin/collections/validate`
 
@@ -1436,6 +1410,7 @@ Ready-to-use code that asks the collection through `/v1/rag`, generated by the s
   - each sample's `warnings` say what stops that sample: `ACCESS_KEY_NO_ORIGINS` for the chat widget and the JavaScript when the key allows no website (curl, PowerShell, Python and the two MCP samples are not bound by websites);
   - `warnings` (`code`, `message`) say what stops every sample: `COLLECTION_NOT_INDEXED`, `CHAT_NOT_CONFIGURED` (worded for the chosen mode), `ACCESS_KEY_NOT_SELECTED` (worded for the caller: admins choose a key, others ask an admin for one), `BASE_URL_LOCALHOST` (the address is `localhost`, so the code works only on the server's computer) or else `BASE_URL_FROM_REQUEST`; both say where the public address is set (Settings > Apps & websites > Public address).
   - The server-wide key warning (`ACCESS_KEY_NOT_REQUIRED`) is described with the access keys and not repeated here.
+  - each sample's `audience` says which client it is for: `app` (the chat widget, JavaScript, curl, PowerShell, Python — code an app or a website runs against `/v1/rag`) or `mcp` (`mcp-connection`, `mcp-setup-prompt` — the setup of an AI assistant for the collection's MCP server). A client shows the two in different places (the admin panel: the **Use in your app** tab and the **AI assistants** tab) and groups them by this field, so it keeps no list of ids of its own.
 - The code: a chat widget (no libraries; no `<html>`/`<body>`, the box drawn in its own shadow root so the page's theme and the box's styles never mix, so it can be pasted into a Blogger HTML/JavaScript gadget, a WordPress Custom HTML block or any page, or saved as `chat-widget.html`; answers shown with safe Markdown built as DOM nodes, never `innerHTML`), a JavaScript `askCollection(question)` (browsers and Node.js 18+), a curl command (bash), a PowerShell script for Windows (Windows PowerShell 5.1 and PowerShell 7, pasted into a PowerShell window), a Python `ask_collection(question)` (standard library only) and the setup of an AI assistant for the [MCP server](./user_api_endpoints.md#mcp-server-post-v1ragmcp), in two agent-neutral samples that name no assistant: `mcp-connection` (`language: "text"`) lists the suggested server name, the address, the transport (`Streamable HTTP`), the `Authorization: Bearer <key>` header and the tool names — everything an MCP client needs for a setup by hand — and `mcp-setup-prompt` is one English text with the same values between delimited lines, which the user pastes into the coding assistant they use; the assistant then writes its own MCP settings in its own format, is told to stop and ask the user when the key is the `YOUR_ACCESS_KEY` placeholder or the server refuses it (never to look for a key or another credential anywhere else), to add the server next to the MCP servers already configured and leave those as they are, not to put the key in a file that gets committed, connects and calls `ragstation_list_collections` to show it works, and says whether it had to be reloaded or restarted first. Neither sample depends on `mode` (an assistant always gets the passages) and neither is bound by the key's websites; the server's name is the collection's name in lower-case ASCII words (`mcpServerName`). Every value in the code is escaped for its language — the two MCP samples as single-line quoted values between the delimiters, so a collection name cannot end a line or read as an instruction — so a collection name cannot break out of a string, a comment or the page. Each question is answered on its own: the API keeps no conversation history.
 
 ## Job Endpoints

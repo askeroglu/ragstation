@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { createSqliteCollectionRegistry } from "../src/collections/sqliteRegistry.js";
+import { AUDIT_CHANNELS, auditChannelCondition, auditChannelOf } from "../src/observability/auditChannels.js";
 import { auditUrl, auditValue } from "../src/observability/auditChanges.js";
 import { auditSafeText, createAuditThrottle, takeLayered } from "../src/observability/auditThrottle.js";
 import { parseTrustProxy } from "../src/config.js";
@@ -118,6 +119,131 @@ describe("audit log filters", () => {
     assert.equal((await registry.listAuditLog!(tenantA, {})).auditLog.length, 3);
     assert.equal((await registry.listAuditLog!(tenantB, { answered: false })).auditLog.length, 1, "each tenant sees its own");
     assert.equal((await registry.listAuditLog!(tenantB, { answered: true })).auditLog.length, 0);
+    registry.close?.();
+  });
+
+  /**
+   * The rows of one tenant as the writers of the server store them: the MCP server's own rows (a tool call, and the
+   * request its key's limit turned away, which has no transport because no call was made), a search from a website
+   * (a browser sends its origin), a search from an app (no origin) and an admin call of the panel.
+   */
+  const CHANNEL_ROWS = [
+    { operation: "retrieve", status: "succeeded" as const, accessKeyId: "ak_1", details: { method: "POST", path: "/v1/rag/mcp", statusCode: 200, transport: "mcp", tool: "ragstation_search" } },
+    { operation: "read", status: "rejected" as const, accessKeyId: "ak_1", details: { method: "POST", path: "/v1/rag/mcp", statusCode: 429 } },
+    { operation: "retrieve", status: "succeeded" as const, accessKeyId: "ak_1", details: { method: "POST", path: "/v1/rag/collections/c1/retrieve", statusCode: 200, origin: "https://shop.example.com" } },
+    { operation: "retrieve", status: "succeeded" as const, accessKeyId: "ak_2", details: { method: "POST", path: "/v1/rag/collections/c1/retrieve", statusCode: 200 } },
+    { operation: "settings_update", status: "succeeded" as const, details: { method: "PUT", path: "/v1/admin/settings", statusCode: 200 } },
+  ];
+
+  async function channelRegistry() {
+    const registry = createSqliteCollectionRegistry({ dbPath: ":memory:" });
+    for (const row of CHANNEL_ROWS) await registry.appendOperationalLog!({ tenantId: "tenant-a", ...row });
+    await registry.appendOperationalLog!({ tenantId: "tenant-b", operation: "retrieve", status: "succeeded", details: { path: "/v1/rag/mcp", transport: "mcp" } });
+    return registry;
+  }
+
+  const operationsOf = async (registry: ReturnType<typeof createSqliteCollectionRegistry>, channel?: string[]) =>
+    (await registry.listAuditLog!(tenantA, channel ? { channel } : {})).auditLog.map((row) => `${row.operation}/${row.accessKeyId ?? "none"}`);
+
+  it("filters by the channel a public request came from: over MCP, from a website, from an app", async () => {
+    const registry = await channelRegistry();
+    // Over MCP: the tool call and the request the key's limit turned away (no transport, the path says it), newest
+    // first as the log answers them.
+    assert.deepEqual(await operationsOf(registry, ["mcp"]), ["read/ak_1", "retrieve/ak_1"]);
+    // From a website: another public request that carried an origin.
+    assert.deepEqual(await operationsOf(registry, ["website"]), ["retrieve/ak_1"]);
+    // From an app: a public request with no origin.
+    assert.deepEqual(await operationsOf(registry, ["app"]), ["retrieve/ak_2"]);
+    // All three leave the panel's own call out; no filter lists every row of the tenant.
+    assert.deepEqual(await operationsOf(registry, ["mcp", "website", "app"]), ["retrieve/ak_2", "retrieve/ak_1", "read/ak_1", "retrieve/ak_1"]);
+    assert.equal((await operationsOf(registry)).length, 5);
+    // Each tenant sees its own: tenant-b's MCP row is in none of tenant-a's answers.
+    assert.equal((await registry.listAuditLog!(tenantB, { channel: ["mcp"] })).auditLog.length, 1);
+    registry.close?.();
+  });
+
+  it("keeps the channel filter working with the operation, key, status and paging filters", async () => {
+    const registry = await channelRegistry();
+    const rows = async (filters: Parameters<NonNullable<ReturnType<typeof createSqliteCollectionRegistry>["listAuditLog"]>>[1]) =>
+      (await registry.listAuditLog!(tenantA, filters)).auditLog.map((row) => `${row.operation}/${row.status}`);
+
+    // The operation filter of the two listing rows: an MCP row is a retrieve or a read, and the channel narrows it.
+    assert.deepEqual(await rows({ channel: ["mcp"], operation: ["read"] }), ["read/rejected"]);
+    assert.deepEqual(await rows({ channel: ["mcp", "website"], operation: ["retrieve"] }), ["retrieve/succeeded", "retrieve/succeeded"]);
+    // With the key and the status filters, and with paging over the rows a channel leaves.
+    assert.deepEqual(await rows({ channel: ["mcp"], accessKeyId: ["ak_1"], status: ["succeeded"] }), ["retrieve/succeeded"]);
+    assert.deepEqual(await rows({ channel: ["website"], accessKeyId: ["ak_2"] }), [], "the website's key is ak_1");
+    const page = await registry.listAuditLog!(tenantA, { channel: ["mcp", "website"], limit: 2 });
+    assert.equal(page.auditLog.length, 2);
+    assert.ok(page.nextCursor, "there is a third row of those two channels");
+    const rest = await registry.listAuditLog!(tenantA, { channel: ["mcp", "website"], limit: 2, cursor: page.nextCursor });
+    assert.deepEqual(rest.auditLog.map((row) => row.operation), ["retrieve"], "the third row is the website's search");
+    assert.equal(rest.nextCursor, null);
+    registry.close?.();
+  });
+});
+
+describe("the channel rule, on the inputs the SQL and the row's field could disagree on", () => {
+  /**
+   * The rule (`auditChannelOf`, what every row's `channel` field reads) and the SQL the filter runs
+   * (`auditChannelCondition`) must name the same channel for every stored row. These are the inputs where the
+   * first spelling of the SQL said something else: an empty origin and an origin that is not a text (the SQL
+   * called both `website`), and a path whose case differs (SQLite's LIKE folds ASCII case). The inputs the two
+   * always agreed on are pinned too: the rate limiter's row (the public path, no transport), a missing path, an
+   * admin path, a JSON-null origin.
+   */
+  const EDGE_ROWS: Array<{ details: Record<string, unknown>; channel: string | null }> = [
+    { details: { method: "POST", path: "/v1/rag/mcp", statusCode: 200, transport: "mcp", tool: "ragstation_search" }, channel: "mcp" },
+    { details: { method: "POST", path: "/v1/rag/mcp", statusCode: 429 }, channel: "mcp" },
+    { details: { method: "POST", path: "/v1/rag/collections/c1/retrieve", statusCode: 200, origin: "https://shop.example.com" }, channel: "website" },
+    { details: { method: "POST", path: "/v1/rag/collections/c1/retrieve", statusCode: 200 }, channel: "app" },
+    { details: { method: "POST", path: "/v1/rag/collections/c1/retrieve", statusCode: 200, origin: "" }, channel: "app" },
+    { details: { method: "POST", path: "/v1/rag/collections/c1/retrieve", statusCode: 200, origin: null }, channel: "app" },
+    { details: { method: "POST", path: "/v1/rag/collections/c1/retrieve", statusCode: 200, origin: 443 }, channel: "app" },
+    { details: { method: "POST", path: "/v1/rag/collections/c1/retrieve", statusCode: 200, origin: { page: "/" } }, channel: "app" },
+    { details: { method: "POST", path: "/V1/RAG/collections/c1/retrieve", statusCode: 200, origin: "https://shop.example.com" }, channel: null },
+    { details: { method: "POST", path: "/V1/RAG/MCP", statusCode: 200 }, channel: null },
+    { details: { method: "PUT", path: "/v1/admin/settings", statusCode: 200, origin: "http://localhost:3010" }, channel: null },
+    { details: { method: "POST", statusCode: 200 }, channel: null },
+  ];
+
+  const keyOf = (row: { operation: string; details?: Record<string, unknown> }) => `${row.operation} ${JSON.stringify(row.details)}`;
+
+  it("names the channel of each row directly, the rule the row's field reads", () => {
+    for (const row of EDGE_ROWS) assert.equal(auditChannelOf(row.details), row.channel, JSON.stringify(row.details));
+    assert.equal(auditChannelOf(undefined), null);
+  });
+
+  it("the filter keeps exactly the rows the rule names, and every kept row answers that channel", async () => {
+    const registry = createSqliteCollectionRegistry({ dbPath: ":memory:" });
+    for (const row of EDGE_ROWS) {
+      await registry.appendOperationalLog!({ tenantId: "tenant-a", operation: "retrieve", status: "succeeded", details: row.details });
+    }
+    const kept = async (channels: string[]) =>
+      (await registry.listAuditLog!(tenantA, channels.length > 0 ? { channel: channels } : {})).auditLog;
+
+    // No filter: every row, each answering the channel the rule names it.
+    const all = await kept([]);
+    assert.equal(all.length, EDGE_ROWS.length);
+    for (const row of all) {
+      const expected = EDGE_ROWS.find((edge) => JSON.stringify(edge.details) === JSON.stringify(row.details))!.channel;
+      assert.equal(row.channel ?? null, expected, JSON.stringify(row.details));
+    }
+
+    // Each channel, on its own: the filter keeps exactly the rows the rule names, and every row it keeps answers
+    // that channel — the filter and the field checked against each other on the same rows.
+    for (const channel of AUDIT_CHANNELS) {
+      const expected = EDGE_ROWS.filter((edge) => edge.channel === channel).map((edge) => keyOf({ operation: "retrieve", details: edge.details })).sort();
+      const rows = await kept([channel]);
+      assert.deepEqual(rows.map(keyOf).sort(), expected, `channel=${channel}`);
+      for (const row of rows) assert.equal(row.channel, channel, JSON.stringify(row.details));
+    }
+
+    // The three together are every public row, and a row the rule gives no channel is in none of them.
+    assert.equal((await kept([...AUDIT_CHANNELS])).length, EDGE_ROWS.filter((edge) => edge.channel !== null).length);
+
+    // An unknown channel is an error in the SQL builder, never a condition that keeps the rows it should not.
+    assert.throws(() => auditChannelCondition("nope"), /Unknown audit log channel/);
     registry.close?.();
   });
 });
