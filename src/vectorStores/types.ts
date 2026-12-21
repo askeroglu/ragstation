@@ -122,6 +122,24 @@ export function isVectorStoreUnreachableError(error: unknown): error is VectorSt
 /** Key of the vector distance on the documents `distancesByIds` returns (never leaves the search). */
 export const CHUNK_DISTANCE_KEY = "__distance";
 
+/**
+ * A search filter in the words of one database, exactly as the adapter that talks to it builds it: the object goes
+ * straight into that database's search (the `filter` argument of `similaritySearchVectorWithScore`), so the
+ * database keeps only the rows the filter names and takes the top-k **after** it. Which keys and operators it has
+ * is the adapter's business and no caller's; `src/vectorStores/` is the only home of a database's query shape.
+ */
+export type SourcePathFilter = Record<string, unknown>;
+
+/**
+ * The empty-list rule of `VectorStoreAdapter.sourcePathFilter`, in one place: every adapter calls it first, so
+ * "no files" is an error on every database instead of a filter one of them reads as "every file".
+ */
+export function assertSourcePaths(sourcePaths: readonly string[]): void {
+  if (sourcePaths.length === 0) {
+    throw new Error("A search limited to files needs at least one file name; a request that names none is answered before the search.");
+  }
+}
+
 /** One stored chunk of an index, as listed for an incremental re-index: id and metadata only (no text, no vector). */
 export type IndexedChunk = {
   id: string;
@@ -205,6 +223,42 @@ export type VectorStoreAdapter = {
     timeoutMs?: number;
     signal?: AbortSignal;
   }): Promise<Document[]>;
+  /**
+   * The filter that limits a search to these source files, **in the words of this adapter's database**: each
+   * adapter builds it in its own file and its database applies it to its own rows before the top-k, so a search
+   * over a few files of a large index still returns k passages of those files. The retrieval code hands it to the
+   * store's `similaritySearchVectorWithScore` as that store's own `filter` argument; nothing outside
+   * `src/vectorStores/` reads what it holds.
+   *
+   * A store with no database of its own (the in-memory one, used by tests) filters the chunks it holds the same
+   * way, before it ranks them.
+   *
+   * An empty list is refused with an error: "these files, none of them" must never turn into "every file" through
+   * an adapter whose database reads an empty filter as no filter at all. A caller that has no file to search
+   * answers before it searches.
+   */
+  sourcePathFilter(input: { collectionName: string; sourcePaths: readonly string[] }): Promise<SourcePathFilter>;
+  /**
+   * Every distinct `sourcePath` value the collection stores, each one once, in no particular order: what the
+   * collection's chunks say about where they were indexed from, however many chunks there are. Where the database
+   * has no distinct aggregation of its own (Chroma, Qdrant, Weaviate) the adapter reads its rows in pages,
+   * metadata only, and keeps the distinct values; where it has one (PostgreSQL) it lets the database do it.
+   *
+   * An empty collection gives an empty list; a collection that does not exist is the typed not-found error, as
+   * everywhere else here.
+   *
+   * One caller needs it, and only when a search has already come back empty: a search limited to files that found
+   * no chunk reads the collection's stored paths to tell "this index was built under another root, so its chunks
+   * carry paths this server does not have" from "there is nothing here" (see `filesStoredUnderAnotherRoot` in
+   * src/documents/searchFiles.ts). That caller gives the whole read one deadline (`timeoutMs` with a `signal`), so
+   * a huge index stops the read rather than the request; a read that stops answers the search as it would have
+   * without the check. A search that finds chunks never pays for it.
+   */
+  distinctSourcePaths(input: {
+    collectionName: string;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+  }): Promise<string[]>;
   /**
    * Removes every chunk of one source file (chunks carry the file's path in metadata.sourcePath). Returns how many
    * chunks and loaded documents were removed.

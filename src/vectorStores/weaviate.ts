@@ -12,8 +12,10 @@ import {
   CollectionNotFoundError,
   EmbeddingDimensionMismatchError,
   VectorStoreUnreachableError,
+  assertSourcePaths,
   type IndexReader,
   type IndexedChunk,
+  type SourcePathFilter,
   type StoredChunk,
   type VectorStoreAdapter,
 } from "./types.js";
@@ -458,6 +460,46 @@ export function createWeaviateVectorStoreAdapter(runtimeConfig: ResolvedConfig):
         return result.objects;
       }, { timeoutMs: input.timeoutMs ?? runtimeConfig.ragTimeoutMs, label: `Weaviate neighbouring chunks in ${name}`, abortSignal: input.signal });
       return objects.map((object) => new Document({ id: readChunkId(object), pageContent: readText(object.properties) ?? "", metadata: readMetadata(object.properties) }));
+    },
+
+    async sourcePathFilter(input) {
+      assertSourcePaths(input.sourcePaths);
+      // Weaviate's filters are built by a collection handle, so this one needs the client (kept after the first
+      // call). `ContainsAny` on the `sourcePath` property (TEXT with FIELD tokenization, so a whole path is one
+      // token) keeps the objects whose path is one of these, and the vector search takes its k from those alone.
+      const handle = await collectionOf(input.collectionName);
+      // The client's own filter type is `FilterValue<string[]>` (weaviate-client): an object with `operator`,
+      // `value` and the two optional keys, which is a `SourcePathFilter` as it stands, so no cast is needed.
+      const filter: SourcePathFilter = handle.filter.byProperty("sourcePath").containsAny([...input.sourcePaths]);
+      return filter;
+    },
+
+    async distinctSourcePaths(input) {
+      const name = input.collectionName;
+      // Weaviate can group by the property (`aggregate.groupBy`), but it answers at most a fixed number of groups
+      // and a collection with more documents than that would come back looking complete. The objects are read page
+      // by page with the `sourcePath` property only and the distinct paths kept here, so every object is looked
+      // at; the whole read runs under the caller's deadline (see the adapter interface).
+      const paths = await weaviateCall(name, async () => {
+        const found = new Set<string>();
+        let after: string | undefined;
+        for (;;) {
+          const handle = await collectionOf(name);
+          const { objects } = await handle.query.fetchObjects({
+            limit: INDEX_READ_PAGE_SIZE,
+            after,
+            returnProperties: ["sourcePath"],
+          });
+          for (const object of objects) {
+            const sourcePath = readMetadata(object.properties).sourcePath;
+            if (typeof sourcePath === "string") found.add(sourcePath);
+          }
+          if (objects.length < INDEX_READ_PAGE_SIZE) break;
+          after = objects[objects.length - 1]!.uuid;
+        }
+        return found;
+      }, { timeoutMs: input.timeoutMs ?? runtimeConfig.ragTimeoutMs, label: `Weaviate stored paths of ${name}`, abortSignal: input.signal });
+      return [...paths];
     },
 
     async deleteSourceChunks(input) {

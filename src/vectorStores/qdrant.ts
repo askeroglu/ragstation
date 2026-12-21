@@ -12,6 +12,7 @@ import {
   CollectionNotFoundError,
   EmbeddingDimensionMismatchError,
   VectorStoreUnreachableError,
+  assertSourcePaths,
   type IndexReader,
   type IndexedChunk,
   type StoredChunk,
@@ -422,6 +423,41 @@ export function createQdrantVectorStoreAdapter(runtimeConfig: ResolvedConfig): V
         { timeoutMs: input.timeoutMs ?? runtimeConfig.ragTimeoutMs, label: `Qdrant neighbouring chunks in ${name}`, abortSignal: input.signal },
       );
       return points.map((point) => new Document({ id: readChunkId(point), pageContent: readText(point.payload) ?? "", metadata: readMetadata(point.payload) }));
+    },
+
+    async sourcePathFilter(input) {
+      assertSourcePaths(input.sourcePaths);
+      // Qdrant's own filter: a keyword `match: { any: [...] }` on the payload key the collection is indexed on
+      // (`createPayloadIndex` above), so the search is served by that index and the k are the k closest of the
+      // named files alone.
+      return { must: [{ key: "metadata.sourcePath", match: { any: [...input.sourcePaths] } }] };
+    },
+
+    async distinctSourcePaths(input) {
+      const name = input.collectionName;
+      // Qdrant has no distinct values of a payload key either, so the points are scrolled page by page, payload
+      // only and no vectors, and the distinct paths are kept here: every point is looked at. The whole read runs
+      // under the caller's deadline, so a huge collection stops the read and not the request that asked for it.
+      const paths = await qdrantCall(name, async () => {
+        const found = new Set<string>();
+        let offset: string | number | undefined;
+        do {
+          const page = await client.scroll(qdrantCollectionName(name), {
+            limit: INDEX_READ_PAGE_SIZE,
+            offset,
+            with_payload: ["metadata.sourcePath"],
+            with_vector: false,
+          });
+          for (const point of page.points) {
+            const sourcePath = readMetadata(point.payload).sourcePath;
+            if (typeof sourcePath === "string") found.add(sourcePath);
+          }
+          const next = page.next_page_offset;
+          offset = typeof next === "string" || typeof next === "number" ? next : undefined;
+        } while (offset !== undefined);
+        return found;
+      }, { timeoutMs: input.timeoutMs ?? runtimeConfig.ragTimeoutMs, label: `Qdrant stored paths of ${name}`, abortSignal: input.signal });
+      return [...paths];
     },
 
     async deleteSourceChunks(input) {

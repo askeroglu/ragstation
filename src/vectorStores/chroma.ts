@@ -11,6 +11,7 @@ import {
   CollectionNotFoundError,
   EmbeddingDimensionMismatchError,
   VectorStoreUnreachableError,
+  assertSourcePaths,
   type IndexReader,
   type IndexedChunk,
   type StoredChunk,
@@ -472,6 +473,43 @@ export function createChromaVectorStoreAdapter(runtimeConfig: ResolvedConfig): V
         pageContent: result.documents?.[index] ?? "",
         metadata: { ...((result.metadatas?.[index] ?? {}) as Record<string, unknown>) },
       }));
+    },
+
+    async sourcePathFilter(input) {
+      assertSourcePaths(input.sourcePaths);
+      // Chroma's own "one of these values" where document: one top-level key, `$in` with an array operand. The
+      // store's search passes it as `where`, so Chroma filters its rows before it takes the k closest.
+      return { sourcePath: { $in: [...input.sourcePaths] } };
+    },
+
+    async distinctSourcePaths(input) {
+      const collectionName = input.collectionName;
+      const timeoutMs = input.timeoutMs ?? runtimeConfig.readyTimeoutMs;
+      const collection = await chromaCall({
+        collectionName,
+        promise: client.getCollection({ name: collectionName }),
+        timeoutMs,
+        label: `Chroma getCollection ${collectionName}`,
+        abortSignal: input.signal,
+      });
+      // Chroma has no distinct values of a metadata key, so the collection is read page by page, metadata only,
+      // and the distinct paths are kept here: every chunk is looked at, whichever ones the database gives first.
+      const paths = new Set<string>();
+      for (let offset = 0; ; offset += INDEX_READ_PAGE_SIZE) {
+        const page = await chromaCall({
+          collectionName,
+          promise: collection.get({ include: ["metadatas" as any], limit: INDEX_READ_PAGE_SIZE, offset }),
+          timeoutMs,
+          label: `Chroma stored paths of ${collectionName}`,
+          abortSignal: input.signal,
+        });
+        for (const metadata of page.metadatas ?? []) {
+          const sourcePath = (metadata as Record<string, unknown> | null)?.sourcePath;
+          if (typeof sourcePath === "string") paths.add(sourcePath);
+        }
+        if (page.ids.length < INDEX_READ_PAGE_SIZE) break;
+      }
+      return [...paths];
     },
 
     async deleteSourceChunks(input) {

@@ -1,0 +1,229 @@
+import assert from "node:assert/strict";
+import { describe, it, mock } from "node:test";
+import { config } from "../src/config.js";
+import { BuiltinEmbeddings } from "../src/embeddings/builtin.js";
+import { Document } from "@langchain/core/documents";
+import { SqliteKeywordIndex } from "../src/keywordIndex/index.js";
+import { createMemoryVectorStoreAdapter } from "../src/vectorStores/memory.js";
+import { fakeVectorStore, fakeVectorStoreAdapter } from "./helpers/fakeVectorStore.js";
+import { RagQueryError, retrieveSources, type KeywordChunkFetcher } from "../src/rag.js";
+
+/** The three files of the keyword index, by the chunk id prefix the fake fetcher uses. */
+const SOURCE_PATHS: Record<string, string> = {
+  a: "/app/data/collections/c1/a.txt",
+  b: "/app/data/collections/c1/b.txt",
+  c: "/app/data/collections/c1/hr/izin raporu.txt",
+};
+
+// Query embedding is stubbed: these tests never download the built-in model.
+mock.method(BuiltinEmbeddings.prototype, "embedQuery", async () => [0.1, 0.2, 0.3]);
+const EMBEDDING = { embeddingProvider: "builtin" as const, embeddingModel: "onnx-community/embeddinggemma-2-ONNX" };
+
+describe("a retrieval limited to given documents", () => {
+  it("sends the adapter's file filter into the vector store's search", async () => {
+    const vectorStoreAdapter = fakeVectorStoreAdapter({ count: 2, search: [] });
+    await retrieveSources("what is the leave policy?", {
+      collectionName: "rag_default_c1",
+      ...EMBEDDING,
+      runtimeConfig: config,
+      vectorStoreAdapter,
+      sourceFiles: {
+        files: ["contract.pdf", "hr/izin raporu 2026.pdf"],
+        documents: [
+          { name: "contract.pdf", sourcePath: "/app/data/collections/c1/contract.pdf" },
+          { name: "hr/izin raporu 2026.pdf", sourcePath: "/app/data/collections/c1/hr/izin raporu 2026.pdf" },
+        ],
+      },
+    });
+
+    assert.deepEqual(vectorStoreAdapter.sourcePathFilterCalls, ["rag_default_c1"], "the filter came from the adapter");
+    assert.deepEqual(vectorStoreAdapter.searchCalls[0]!.filter, {
+      sourcePath: { $in: ["/app/data/collections/c1/contract.pdf", "/app/data/collections/c1/hr/izin raporu 2026.pdf"] },
+    }, "the filter went into the search, so the database applies it before the top-k");
+  });
+
+  it("limits the keyword half of a hybrid search to the same files", async () => {
+    // The keyword index holds a chunk of each file, all three matching the question; only the named file's chunk
+    // may come back, so the fused list is the vector hits plus that one.
+    const index = new SqliteKeywordIndex(":memory:");
+    index.addChunks("rag_default_c1", [
+      { id: "a:0", sourcePath: "/app/data/collections/c1/a.txt", title: "", text: "the ZX77 spare part" },
+      { id: "b:0", sourcePath: "/app/data/collections/c1/b.txt", title: "", text: "the ZX77 spare part too" },
+      { id: "c:0", sourcePath: "/app/data/collections/c1/hr/izin raporu.txt", title: "", text: "ZX77 once more" },
+    ]);
+    const vectorStoreAdapter = fakeVectorStoreAdapter({ count: 1, search: [] });
+    const fetchKeywordChunks: KeywordChunkFetcher = async (input) => input.ids.map((id) => new Document({
+      id,
+      pageContent: `chunk ${id}`,
+      metadata: { documentId: id.split(":")[0], chunkIndex: 0, sourcePath: SOURCE_PATHS[id.split(":")[0]!]!, __distance: 0.2 },
+    }));
+
+    const result = await retrieveSources("ZX77", {
+      collectionName: "rag_default_c1",
+      ...EMBEDDING,
+      runtimeConfig: { ...config, retrievalDistanceThreshold: 1.2 },
+      vectorStoreAdapter,
+      hybrid: { weight: 5 },
+      keywordIndex: index,
+      fetchKeywordChunks,
+      sourceFiles: {
+        files: ["a.txt", "hr/izin raporu.txt"],
+        documents: [
+          { name: "a.txt", sourcePath: SOURCE_PATHS.a! },
+          { name: "hr/izin raporu.txt", sourcePath: SOURCE_PATHS.c! },
+        ],
+      },
+    });
+    assert.deepEqual(result.sources.map((source) => source.documentId).sort(), ["a", "c"], "no chunk of the unnamed file");
+    assert.equal(result.keyword?.applied, true);
+    assert.equal(result.keyword?.matches, 2);
+    index.close();
+  });
+
+  it("searches the whole collection when no file is named", async () => {
+    const vectorStoreAdapter = fakeVectorStoreAdapter({ count: 2, search: [] });
+    await retrieveSources("an ordinary question", {
+      collectionName: "rag_default_c1",
+      ...EMBEDDING,
+      runtimeConfig: config,
+      vectorStoreAdapter,
+    });
+    assert.deepEqual(vectorStoreAdapter.sourcePathFilterCalls, []);
+    assert.equal(vectorStoreAdapter.searchCalls[0]!.filter, undefined);
+    assert.deepEqual(vectorStoreAdapter.distinctSourcePathsCalls, [], "no read of stored paths without a file limit");
+  });
+
+  // The three ways a search that named documents can come back with nothing.
+  const named = {
+    files: ["contract.pdf", "hr/izin raporu.pdf"],
+    documents: [
+      { name: "contract.pdf", sourcePath: "/srv/rag/data/collections/c1/contract.pdf" },
+      { name: "hr/izin raporu.pdf", sourcePath: "/srv/rag/data/collections/c1/hr/izin raporu.pdf" },
+    ],
+  };
+
+  it("answers the re-index error when the named documents' chunks are stored under another root", async () => {
+    // The index was built under the Docker root and read from a checkout: the filter matches none of its chunks.
+    const vectorStoreAdapter = fakeVectorStoreAdapter({
+      count: 2,
+      search: [],
+      storedSourcePaths: [
+        "/app/data/collections/c1/contract.pdf",
+        "/app/data/collections/c1/hr/izin raporu.pdf",
+        "/app/data/collections/c1/other.txt",
+      ],
+    });
+    await assert.rejects(
+      () => retrieveSources("how many leave days?", {
+        collectionName: "rag_default_c1",
+        ...EMBEDDING,
+        runtimeConfig: config,
+        vectorStoreAdapter,
+        sourceFiles: named,
+      }),
+      (error: unknown) => {
+        assert.ok(error instanceof RagQueryError);
+        assert.equal(error.code, "SEARCH_FILES_ROOT_MISMATCH");
+        assert.equal(error.statusCode, 409);
+        assert.deepEqual(error.details, { documents: 2, files: ["contract.pdf", "hr/izin raporu.pdf"] });
+        // The message names the fix and carries no server path.
+        assert.match(error.message, /re-index/i);
+        assert.equal(error.message.includes("/app/data"), false);
+        return true;
+      },
+    );
+    assert.deepEqual(vectorStoreAdapter.distinctSourcePathsCalls, [{ collectionName: "rag_default_c1", timeoutMs: config.ragTimeoutMs }]);
+  });
+
+  it("answers the error from an index of thousands of chunks whose named documents come last", async () => {
+    // The check reads every stored path of the collection, not the chunks the database gives first: here a real
+    // adapter (the in-memory one) holds 1_500 chunks of other files, all written before the two of the named
+    // documents, and all of them under another root. A read bounded by any count would stop long before them.
+    const store = createMemoryVectorStoreAdapter();
+    const name = "rag_default_c1";
+    await store.createCollection({ name, distanceMetric: "cosine" });
+    const others = Array.from({ length: 1_500 }, (_, index) => new Document({
+      id: `other:${index}`,
+      pageContent: `another passage ${index}`,
+      metadata: { documentId: `other-${index}`, chunkIndex: index, sourcePath: `/app/data/collections/c1/other-${index}.txt` },
+    }));
+    const last = others.length;
+    const mine = named.documents.map((document, index) => new Document({
+      id: `mine:${index}`,
+      pageContent: `the named passage ${index}`,
+      metadata: {
+        documentId: `mine-${index}`,
+        chunkIndex: last + index,
+        sourcePath: document.sourcePath.replace("/srv/rag/", "/app/"),
+      },
+    }));
+    const embeddings = { embedDocuments: async (texts: string[]) => texts.map(() => [1, 0]), embedQuery: async () => [1, 0] };
+    await store.vectorStore(name, embeddings as never).addVectors(
+      [...others, ...mine].map(() => [1, 0]),
+      [...others, ...mine],
+      { ids: [...others, ...mine].map((document) => document.id!) },
+    );
+    // The search itself finds nothing (the filter matches none of these paths); only the store's search is faked.
+    const vectorStoreAdapter = { ...store, vectorStore: () => fakeVectorStore([]) } as unknown as Parameters<typeof retrieveSources>[1]["vectorStoreAdapter"];
+
+    await assert.rejects(
+      () => retrieveSources("how many leave days?", {
+        collectionName: name,
+        ...EMBEDDING,
+        runtimeConfig: config,
+        vectorStoreAdapter,
+        sourceFiles: named,
+      }),
+      (error: unknown) => {
+        assert.ok(error instanceof RagQueryError);
+        assert.equal(error.code, "SEARCH_FILES_ROOT_MISMATCH");
+        assert.deepEqual(error.details, { documents: 2, files: ["contract.pdf", "hr/izin raporu.pdf"] });
+        return true;
+      },
+    );
+    await store.deleteCollection({ name });
+  });
+
+  it("answers the search as before when the chunks are under this server's root", async () => {
+    // Valid names, chunks stored under the current root, and none of them within the threshold: nothing to say.
+    const vectorStoreAdapter = fakeVectorStoreAdapter({
+      count: 2,
+      search: [],
+      storedSourcePaths: named.documents.map((document) => document.sourcePath),
+    });
+    const result = await retrieveSources("an unrelated question", {
+      collectionName: "rag_default_c1",
+      ...EMBEDDING,
+      runtimeConfig: config,
+      vectorStoreAdapter,
+      sourceFiles: named,
+    });
+    assert.deepEqual(result.sources, []);
+    assert.deepEqual(vectorStoreAdapter.distinctSourcePathsCalls, [{ collectionName: "rag_default_c1", timeoutMs: config.ragTimeoutMs }],
+      "the check ran, and found the chunks of this server");
+  });
+
+  it("leaves a search whose chunks are all above the distance threshold alone", async () => {
+    // The chunks came back (so the filter matched) and the threshold left them out: today's answer, no read.
+    const chunk = new Document({
+      id: "a:0",
+      pageContent: "a passage",
+      metadata: { documentId: "a", chunkIndex: 0, sourcePath: named.documents[0]!.sourcePath },
+    });
+    const vectorStoreAdapter = fakeVectorStoreAdapter({
+      count: 1,
+      search: [[chunk, 2.5]],
+      storedSourcePaths: ["/app/data/collections/c1/contract.pdf"],
+    });
+    const result = await retrieveSources("an unrelated question", {
+      collectionName: "rag_default_c1",
+      ...EMBEDDING,
+      runtimeConfig: { ...config, retrievalDistanceThreshold: 1.2 },
+      vectorStoreAdapter,
+      sourceFiles: named,
+    });
+    assert.deepEqual(result.sources, [], "the threshold still decides");
+    assert.equal(result.thresholdLeftOut, 1);
+    assert.deepEqual(vectorStoreAdapter.distinctSourcePathsCalls, [], "a search that found chunks is never slowed by the check");
+  });
+});

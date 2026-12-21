@@ -1,0 +1,264 @@
+import path from "node:path";
+import type { ResolvedConfig } from "../config.js";
+import { HttpError } from "../http/errors.js";
+import { normalizeForKeywords } from "../keywordIndex/normalize.js";
+import type { RagCollection } from "../collections/types.js";
+import type { VectorStoreAdapter } from "../vectorStores/types.js";
+import { listCollectionFiles, resolveCollectionSource } from "./collectionFiles.js";
+
+/**
+ * The documents a search names: the API's `files` list turned into the `sourcePath` values the chunks store.
+ *
+ * A client names a document the way the collection's document list names it (the name relative to the
+ * collection's own folder, "/" separated — the same string the search results and `ragstation_list_documents`
+ * give); the server turns that into the absolute path each chunk carries in `metadata.sourcePath` by joining the
+ * collection's folder, which is the mapping the delete route already uses. Names are checked against the document
+ * list, so a wrong name is refused whatever root the index was built under, and an unknown one is answered with
+ * the collection's own closest names as suggestions.
+ */
+
+/** How many similar names of the collection one unknown name is answered with. */
+export const MAX_FILE_SUGGESTIONS = 3;
+
+/** A name of the collection offered for one that is not there. */
+export type FileSuggestion = { name: string; suggestions: string[] };
+
+/**
+ * How far two names may be apart and still be offered: nothing at all under five characters (only a case,
+ * diacritic or Turkish-letter difference then matches), one up to eight, two up to sixteen, three above.
+ */
+function toleranceFor(length: number): number {
+  if (length < 5) return 0;
+  if (length < 9) return 1;
+  if (length < 17) return 2;
+  return 3;
+}
+
+/**
+ * Levenshtein distance, stopped at `limit`: a name further apart than the limit is never a suggestion, and the
+ * comparison of a long collection against one unknown name stays cheap.
+ */
+function distanceWithin(a: string, b: string, limit: number): number {
+  if (a === b) return 0;
+  if (Math.abs(a.length - b.length) > limit) return limit + 1;
+  let previous = Array.from({ length: b.length + 1 }, (_, index) => index);
+  for (let i = 1; i <= a.length; i += 1) {
+    const current = [i];
+    let rowMinimum = i;
+    for (let j = 1; j <= b.length; j += 1) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      const value = Math.min(previous[j]! + 1, current[j - 1]! + 1, previous[j - 1]! + cost);
+      current.push(value);
+      if (value < rowMinimum) rowMinimum = value;
+    }
+    if (rowMinimum > limit) return limit + 1;
+    previous = current;
+  }
+  return previous[b.length]!;
+}
+
+const baseNameOf = (name: string) => name.slice(name.lastIndexOf("/") + 1);
+const withoutExtension = (name: string) => name.replace(/\.[^./\\]+$/, "");
+
+/**
+ * The collection's names that look like `unknown`, closest first and at most `limit` of them: the same name in
+ * another letter case or with Turkish letters (both folded before they are compared), a small spelling difference,
+ * a forgotten sub-folder (the file's own name compared) or a forgotten extension (the name without it). Empty when
+ * nothing in the collection is close enough.
+ */
+export function suggestFileNames(unknown: string, known: readonly string[], limit: number = MAX_FILE_SUGGESTIONS): string[] {
+  const wanted = normalizeForKeywords(unknown.normalize("NFC"));
+  if (wanted === "") return [];
+  const scored: Array<{ name: string; distance: number }> = [];
+  for (const candidate of known) {
+    const full = normalizeForKeywords(candidate);
+    const base = normalizeForKeywords(baseNameOf(candidate));
+    const stem = normalizeForKeywords(withoutExtension(baseNameOf(candidate)));
+    const wantedStem = normalizeForKeywords(withoutExtension(baseNameOf(unknown)));
+    const distance = Math.min(
+      distanceWithin(wanted, full, 3),
+      distanceWithin(wanted, base, 3),
+      wantedStem === "" ? Infinity : distanceWithin(wantedStem, stem, 3),
+    );
+    const tolerance = toleranceFor(Math.max(wanted.length, full.length));
+    if (distance <= tolerance) scored.push({ name: candidate, distance });
+  }
+  scored.sort((left, right) => left.distance - right.distance || (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
+  return scored.slice(0, limit).map((entry) => entry.name);
+}
+
+/**
+ * The matcher of one collection's names: the name of the document list a request's name stands for, or undefined
+ * when the collection holds nothing like it.
+ *
+ * A name the list holds **word for word** stands for itself, whatever else folds to it: on a case-sensitive file
+ * system a folder can hold `Rapor.md` and `rapor.md` at once, and a request for either one must search that one
+ * and not the other. Only when the list holds no such name does the folded match take over (letter case and
+ * Turkish letters are not a difference), and then the first of them the folder scan lists is the one.
+ */
+export function fileNameMatcher(listed: readonly string[]): (requested: string) => string | undefined {
+  const exact = new Set(listed.map((name) => name.normalize("NFC")));
+  const byFoldedName = new Map<string, string>();
+  for (const name of listed) {
+    const folded = normalizeForKeywords(name);
+    if (!byFoldedName.has(folded)) byFoldedName.set(folded, name);
+  }
+  return (requested) => {
+    const wanted = requested.normalize("NFC");
+    return exact.has(wanted) ? wanted : byFoldedName.get(normalizeForKeywords(wanted));
+  };
+}
+
+/**
+ * Checks a request's `files` against the collection's document list and answers the stored `sourcePath` of each.
+ *
+ * Throws `HttpError` 400 `SEARCH_FILES_TOO_MANY` when the list is longer than the setting `maxSearchFiles`, and
+ * 400 `SEARCH_FILES_NOT_FOUND` when a name is not a document of the collection; the second's `details.files` lists
+ * every unknown name with up to `MAX_FILE_SUGGESTIONS` similar names of the collection, and the message points to
+ * the document list when nothing is close.
+ *
+ * The returned documents are in the order the request gave them, with repeats left out. A document the collection
+ * holds but has never indexed (an unsupported file type, or a change not indexed yet) is a document of the
+ * collection: it is accepted and simply has no chunks to return.
+ */
+export async function resolveSearchFiles(input: {
+  runtimeConfig: ResolvedConfig;
+  collection: Pick<RagCollection, "id" | "sourceFolder">;
+  files: readonly string[];
+}): Promise<SearchFileScope> {
+  const { runtimeConfig, collection } = input;
+  const files = input.files.map((name) => name.normalize("NFC").trim()).filter((name) => name !== "");
+  if (files.length === 0) {
+    throw new HttpError(400, "INVALID_REQUEST_BODY", "Name at least one document in `files`, or leave it out to search the whole collection.");
+  }
+  const maxSearchFiles = runtimeConfig.maxSearchFiles;
+  if (files.length > maxSearchFiles) {
+    throw new HttpError(400, "SEARCH_FILES_TOO_MANY",
+      `A search names at most ${maxSearchFiles} documents (the server setting maxSearchFiles); this one named ${files.length}.`,
+      { maxSearchFiles, given: files.length });
+  }
+
+  const source = await resolveCollectionSource(runtimeConfig, collection);
+  const listed = await listCollectionFiles(source.folder);
+  const names = listed.map((file) => file.name);
+  const matchName = fileNameMatcher(names);
+
+  const documents: SearchFile[] = [];
+  const unknown: string[] = [];
+  const seen = new Set<string>();
+  for (const name of files) {
+    const listedName = matchName(name);
+    if (listedName === undefined) {
+      unknown.push(name);
+      continue;
+    }
+    if (seen.has(listedName)) continue;
+    seen.add(listedName);
+    documents.push({ name: listedName, sourcePath: path.join(source.folder, listedName) });
+  }
+
+  if (unknown.length > 0) {
+    const suggestions: FileSuggestion[] = unknown.map((name) => ({ name, suggestions: suggestFileNames(name, names) }));
+    const nothingClose = suggestions.every((entry) => entry.suggestions.length === 0);
+    const named = unknown.length === 1
+      ? `${JSON.stringify(unknown[0])} is not a document of this collection.`
+      : `${unknown.length} of the documents named in this request are not documents of this collection.`;
+    // With nothing close there is nothing in details to read, so the message says where the names are.
+    const message = nothingClose
+      ? `${named} Nothing in it is close to ${unknown.length === 1 ? "that name" : "those names"}. See the collection's document list for the names it holds.`
+      : `${named} The closest names of the collection are in details.files.`;
+    throw new HttpError(400, "SEARCH_FILES_NOT_FOUND", message, { files: suggestions });
+  }
+
+  return { documents, files };
+}
+
+/**
+ * How long the other-root check may take (`filesStoredUnderAnotherRoot`). The read of the collection's stored
+ * paths looks at every chunk, so it has one deadline of its own, whatever the index holds; when it comes the
+ * request keeps the answer it would have had. The one caller in src/rag.ts passes the search's own budget instead.
+ */
+export const SOURCE_PATH_READ_TIMEOUT_MS = 30_000;
+
+/** One document a search reads: the collection's own name for it and the path its chunks carry. */
+export type SearchFile = { name: string; sourcePath: string };
+
+/**
+ * The documents a search is limited to: what the client named and what the index stores. `files` is what the
+ * request gave (its order and its repeats, what the answer echoes and the audit row keeps); `documents` are the
+ * documents behind it, without repeats, each with the stored path its chunks carry.
+ */
+export type SearchFileScope = {
+  documents: SearchFile[];
+  files: readonly string[];
+};
+
+/**
+ * A path split into the parts to compare: both separators (a path stored on one machine and read on another
+ * carries the other one's) and lower case (the file system of the machine that indexed it may not mind the case).
+ */
+function pathSegments(value: string): string[] {
+  return value.split(/[/\\]/u).filter((segment) => segment !== "").map((segment) => segment.toLowerCase());
+}
+
+/**
+ * True when `stored` is a chunk of `file` written under **another root**: it ends with the document's own name
+ * (so it is that document, and no other document of one collection has that name), and it is not the path this
+ * server builds for it — the index was built elsewhere (an index copied from another machine or root, or chunks
+ * an incremental re-index copied from such a build), so no filter on this server's path can find those chunks.
+ */
+export function storedUnderAnotherRoot(stored: string, file: SearchFile): boolean {
+  const tail = pathSegments(file.name);
+  const segments = pathSegments(stored);
+  if (tail.length === 0 || segments.length < tail.length) return false;
+  for (let index = 0; index < tail.length; index += 1) {
+    if (tail[index] !== segments[segments.length - tail.length + index]) return false;
+  }
+  return stored !== file.sourcePath;
+}
+
+/**
+ * What a search limited to documents reads when it found no chunk at all: the documents whose chunks the index
+ * stores under another root (`storedUnderAnotherRoot`), so the caller can say so instead of answering nothing.
+ *
+ * It asks the adapter for **every distinct** stored path of the collection (`VectorStoreAdapter.distinctSourcePaths`,
+ * one call, only on this path: a search that finds chunks never comes here) and answers the documents of `scope`
+ * whose chunks it finds among them. The answer is the collection's own, not a sample of the chunks the database
+ * happens to give first, so a named document is recognised however many chunks the index holds before it.
+ *
+ * The whole read runs under one deadline (`timeoutMs`, default `SOURCE_PATH_READ_TIMEOUT_MS`), which the caller's
+ * `signal` is folded into: an index too large to read in time stops the check, and the caller answers the search as
+ * it would have without it rather than failing.
+ *
+ * The deadline is a timer of this file's own, not `AbortSignal.timeout`, whose timer is **unref'd** and so does not
+ * keep the process running: a wait whose only pending work is that deadline never ends — the process ends with the
+ * read still pending, which is what cancelled these unit tests on Linux CI. It is not `withTimeoutAndAbort` either:
+ * that settles the caller's wait, while the adapter has to be *told* to stop, by the signal, and the caller's own
+ * abort reason has to reach the caller. The timer is cleared when the read ends, so none outlives it.
+ */
+export async function filesStoredUnderAnotherRoot(input: {
+  adapter: VectorStoreAdapter;
+  collectionName: string;
+  scope: SearchFileScope;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}): Promise<SearchFile[]> {
+  const timeoutMs = input.timeoutMs ?? SOURCE_PATH_READ_TIMEOUT_MS;
+  const deadlineController = new AbortController();
+  const deadlineTimer = setTimeout(() => {
+    deadlineController.abort(new DOMException(`Reading the stored paths took longer than ${timeoutMs}ms.`, "TimeoutError"));
+  }, timeoutMs);
+  const deadline = deadlineController.signal;
+  const signal = input.signal ? AbortSignal.any([input.signal, deadline]) : deadline;
+  try {
+    const stored = await input.adapter.distinctSourcePaths({
+      collectionName: input.collectionName,
+      timeoutMs,
+      signal,
+    });
+    if (stored.length === 0) return [];
+    return input.scope.documents.filter((file) => stored.some((storedPath) => storedUnderAnotherRoot(storedPath, file)));
+  } finally {
+    clearTimeout(deadlineTimer);
+  }
+}

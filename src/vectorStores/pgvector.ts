@@ -12,6 +12,7 @@ import {
   CollectionNotFoundError,
   EmbeddingDimensionMismatchError,
   VectorStoreUnreachableError,
+  assertSourcePaths,
   type IndexReader,
   type IndexedChunk,
   type StoredChunk,
@@ -481,6 +482,28 @@ export function createPgvectorVectorStoreAdapter(runtimeConfig: ResolvedConfig):
         { timeoutMs: input.timeoutMs ?? runtimeConfig.ragTimeoutMs, label: `pgvector neighbouring chunks in ${name}`, abortSignal: input.signal },
       );
       return rows.map((row) => new Document({ id: row.id, pageContent: row.text ?? "", metadata: { ...(row.metadata ?? {}) } }));
+    },
+
+    async sourcePathFilter(input) {
+      assertSourcePaths(input.sourcePaths);
+      // LangChain's MetadataFilter for "one of these values": it builds a bound `metadata ->> $n IN (...)` clause,
+      // so PostgreSQL filters the table's rows and the LIMIT takes the k closest of the named files alone.
+      return { sourcePath: { in: [...input.sourcePaths] } };
+    },
+
+    async distinctSourcePaths(input) {
+      const name = input.collectionName;
+      // PostgreSQL does the distinct itself, on the index createCollection makes on this key, so the read is one
+      // query however many chunks the collection holds, and one row per document rather than one per chunk.
+      const { rows } = await pgCall(
+        name,
+        () => pool.query<{ source_path: string }>(
+          `SELECT DISTINCT metadata ->> 'sourcePath' AS source_path FROM ${pgvectorTableName(name)}
+            WHERE metadata ->> 'sourcePath' IS NOT NULL ORDER BY 1`,
+        ),
+        { timeoutMs: input.timeoutMs ?? runtimeConfig.ragTimeoutMs, label: `pgvector stored paths of ${name}`, abortSignal: input.signal },
+      );
+      return rows.map((row) => row.source_path);
     },
 
     async deleteSourceChunks(input) {
