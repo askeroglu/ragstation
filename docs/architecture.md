@@ -664,7 +664,7 @@ A search covers the whole collection by default; `files` on `/retrieve` and `/qu
 - **A name is the document list's name, joined to the collection's folder.** The client sends the name the document list and the search results give (relative to the collection's folder, `/` separated); the server turns it into the stored absolute `sourcePath` by joining the collection's own folder — the mapping the document delete route already relies on. Names are matched **word for word** first against the document list and folded (letter case, Turkish letters) only when no listed name matches, so a collection holding both `Rapor.md` and `rapor.md` — which a case-sensitive file system allows — searches the name asked for and not the first the folder scan happens to list; then an unknown name is a 400 listing the unknown names with the closest names of the collection as suggestions.
 - **A folder is expanded to its documents before the search, never filtered by prefix.** A name ending in `/` stands for every document under it, recursively: the resolution walks the collection's document list (which it already reads for exact names) and turns the folder into the same list of exact stored paths a client could have typed, so the vector stores keep their one exact-match filter shape — no database's filter language offers a portable path-prefix match (below) — and the keyword index's SQL is unchanged. Expansion is also what keeps the limit honest: `maxSearchFiles` counts the documents the search reads, so a folder counts every document under it rather than one entry, and the overlaps (a file named and inside a named folder) are searched once. The boundary is the trailing slash of the prefix itself, so `reports/2026/` covers `reports/2026/sub/q2.pdf` and never `reports/2026-other/x.pdf`; matching folds letter case and Turkish letters as file names do, exact first; a folder the collection holds no document in is unknown, as a wrong file name is — an empty scope must never become "every document", nor silently search nothing; and the root (`/`) is refused, because the whole collection is what leaving `files` out already means. The cost is bounded by the same setting: at most 200 exact paths in one filter, which the conformance suite already pins on every database.
 - **An empty search of the named documents is checked before it is answered as empty.** A name becomes the absolute path of the collection's folder on **this** server; an index built under another root (Docker `/app/...` read from a checkout, or the reverse, or chunks an incremental re-index copied from such a build) keeps its own paths, and no database's filter language offers a suffix match (Chroma's `where` has no prefix operator, pgvector's `MetadataFilter` has no `LIKE`, Qdrant's keyword match is exact, Weaviate's `ContainsAny` is token equality) — so a filter on this server's own paths cannot find those chunks. When a `files` search finds no chunk at all, the retrieval code asks the adapter for **every distinct stored path of the collection** (`VectorStoreAdapter.distinctSourcePaths`, one call in every adapter — a metadata read, not a second search) and, when a named document's chunks are there under paths this server does not build, searches again on the union of this server's paths and the stored ones: the chunks come back whatever root wrote them (a chunk keeps its stored path and is cited by its file name). Only when that second search also finds nothing — the index holds the documents' names under another root but none of their chunks — does it answer 409 `SEARCH_FILES_ROOT_MISMATCH` naming the fix: a re-index, which writes those paths again. The comparison is by the path's **segments** — both separators split, one spelling of the same letters, lower case — so a path stored on one machine and read on another still matches, and a stored path is answered for a named document only when it is **that document's own**: the document's whole name, directly inside the collection's folder (recognised by its last part, the collection's id for an upload collection and the server folder for a folder collection, which no other root takes away), and never the path of another document of the collection — a namesake one sub-folder down (`hr/notes.md` for a search of `notes.md`) is left out even when it is under this server's own root, which the collection's own document list decides (`storedUnderAnotherRoot` and `storedAsAnotherDocument` in [src/documents/searchFiles.ts](../src/documents/searchFiles.ts)). It is the collection's own answer and not a sample of it: PostgreSQL does the distinct on the index of that key in one query, and Chroma, Qdrant, Weaviate and OpenSearch — read page by page, metadata only (the first three have no distinct values of a metadata key, a payload key or a property; the OpenSearch adapter does not use its terms aggregation, see its `distinctSourcePaths`) — share one page loop (`readAllPages` in [src/vectorStores/pagedRead.ts](../src/vectorStores/pagedRead.ts), each giving it its own page read), so the named document is found whatever the number of chunks before it and whichever chunks the database gives first. It costs nothing on a search that finds chunks (the read and the second search happen only on the empty path — extra vector searches, only on a search that found nothing, in batches of `maxSearchFiles` paths as above); it has one deadline of its own, over the whole read and not over each page (the search's own budget, with the request's abort folded into it), so an index too large to read in time answers the search as it would have rather than running on — the read stops asking for pages, it does not carry on through the collection in the background; and a check that cannot run is logged and answered as the empty search would have been — never a failure of the check. The permanent fix — storing a root-independent name in each chunk — needs an index format change and is planned ([docs/roadmap.md](./roadmap.md#later)); until then the same root limitation applies to `deleteSourceChunks` on such chunks.
-- **Measured** with `npm run eval` (built-in model, k 5, threshold 1.2, 81 questions): without the limit the benchmark gives the numbers it gave before the feature (the 73 baseline questions question-for-question unchanged: hit@1 90%, hit@5 100%, MRR 0.94) — the code path without `files` is untouched; the 8 questions that name documents are all answered within the documents they name; and `--limit-to-expected` (each question searched within its expected document only) gives hit@1 94%, hit@5 100%, MRR 0.97: the limit never costs, and naming the right document raises hit@1 because a distractor file can no longer take the top-1 slot.
+- **Measured** with `npm run eval` (built-in model, k 5, threshold 1.2; the corpus then had 81 questions, 8 of them naming documents): without the limit the benchmark gives the numbers it gave before the feature (the 73 baseline questions question-for-question unchanged: hit@1 90%, hit@5 100%, MRR 0.94) — the code path without `files` is untouched; the 8 questions that named documents were all answered within the documents they named; and `--limit-to-expected` (each question searched within its expected document only) gives hit@1 94%, hit@5 100%, MRR 0.97: the limit never costs, and naming the right document raises hit@1 because a distractor file can no longer take the top-1 slot.
 
 The important distinction here is this:
 
@@ -993,18 +993,26 @@ For this reason the system falls into the class of "a Vanilla RAG that works as 
 
 This part is especially important, because the difference between theory and the repo shows here.
 
-### 11.1 The evaluation and benchmark loop is missing
+### 11.1 The evaluation loop measures retrieval, not answers
 
 For a Vanilla RAG backend to be considered solid in practice, this question must be answered:
 
 "Does the system produce correct retrieval and reasonable answer quality?"
 
-Although there is benchmark data in the repo, there is no backend-side evaluation pipeline that runs it.
+The retrieval half of it has an answer. `npm run eval` ([scripts/eval.ts](../scripts/eval.ts)) loads and chunks every file of [test/eval/](../test/eval/) with the indexer's own functions, embeds the chunks and the questions of [test/eval/questions.json](../test/eval/questions.json) with the real built-in model **in this process** (no server, no Chroma, no HTTP) and reports hit@1, hit@5 (its default `k`) and MRR, whether the expected location fields came back and what the distance threshold removed. Its flags turn the retrieval settings it compares on and off (`--hybrid`, `--keyword-weight`, `--rerank`, `--neighbours`, `--chunk-size`, `--threshold`, `--embedding-model`, `--no-ocr`, `--no-files`, `--limit-to-expected`, and the rest in the file's own usage text), and they are how the measured numbers under [Hybrid search](#hybrid-search), [Neighbouring passages](#neighbouring-passages) and [Search within given documents](#search-within-given-documents) below were produced. The rule for a change to ingestion, chunking or retrieval is to run it before and after and to put the two tables in the commit.
+
+What it does not do is the rest of the question:
+
+- it reads one corpus — a fictional handbook in every format — with the built-in model only, so it says nothing about a collection of your own documents or about another embedding model's ranking
+- it measures retrieval, never a generated answer: no answer is produced and no answer quality is judged
+- it is a script an operator runs, not part of `npm test` or of CI (it downloads the built-in model once), so no change is refused by it automatically
+
+Running an evaluation on a collection of your own documents is planned ([roadmap.md](./roadmap.md#next)).
 
 Result:
 
 - the architecture works
-- the quality measurement is not systematic
+- retrieval quality is measured on one corpus with one model; answer quality is not measured at all
 
 ### 11.2 Test status
 
@@ -1013,7 +1021,7 @@ The repo has automated tests: unit tests under `test/` (config, registry, ingest
 What is missing is more about coverage and quality measurement:
 
 - test coverage is not measured and reported
-- there is no automated test that measures real generation / retrieval quality (see 11.1)
+- no check of the test suite measures retrieval or generation quality: `npm run eval` measures retrieval quality but is a script an operator runs, and nothing measures the quality of a generated answer (see 11.1)
 
 ### 11.3 Retrieval observability status
 
@@ -1156,9 +1164,8 @@ In this definition these claims are true:
 
 But these claims are not yet true:
 
-- there is a measured quality assurance
+- there is a measured quality assurance beyond the retrieval evaluation of `npm run eval` (see 11.1: answer quality is not measured, and nothing on your own documents is)
 - production hardening is complete
-- there is benchmark automation
 - test coverage has been measured and found sufficient (tests exist; coverage is not measured)
 - mature retrieval observability exists
 
@@ -1180,9 +1187,9 @@ So the goal of "defining and implementing Vanilla RAG as a backend" has largely 
 
 The remaining gaps are more about system maturity than about the core architecture:
 
-- benchmark/evaluation
-- measuring test coverage (tests exist; coverage and quality measurement do not)
-- richer retrieval (metadata filters; reranking and hybrid search exist) and more file formats
+- answer quality, and an evaluation of your own documents (retrieval quality on the built-in corpus is measured: `npm run eval`, see 11.1)
+- measuring test coverage (tests exist; coverage measurement does not)
+- richer retrieval (metadata filters, reranking and hybrid search exist) and more file formats
 - richer observability (metrics)
 
 The planned features are listed in [roadmap.md](roadmap.md).
