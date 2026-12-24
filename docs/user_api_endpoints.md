@@ -540,6 +540,7 @@ Notes:
 - `sources[].sourcePath` of a collection that reads a server folder is relative to the server folders root (for example `hr/policies/leave.pdf`) and never an absolute path of the server; for uploaded documents it is the path under `data/collections/<id>`.
 - `retrieve.embeddingProvider` / `retrieve.embeddingModel` are the effective embedding used for the retrieval request: always the pair the collection's active index was built with, never a default of the server.
 - **Only some documents?** Send `files`: see [Retrieve within given documents](#retrieve-within-given-documents). The response then echoes the names it searched.
+- **Only some records' metadata?** Send `metadata`: see [Retrieve by metadata](#retrieve-by-metadata).
 
 ### `POST /v1/rag/collections/:collectionId/query`
 
@@ -593,6 +594,7 @@ Notes:
 - **Neighbouring passages.** When the collection has them on, see [Neighbouring passages](#neighbouring-passages): the response carries `context` (what the chat model got: each passage found with the passages around it) and `neighbours`.
 - `query.chatModel` / `query.chatServiceId` are the chat LLM that generated the answer.
 - **Only some documents?** Send `files`: see [Retrieve within given documents](#retrieve-within-given-documents). The response then echoes the names the answer was grounded in.
+- **Only some records' metadata?** Send `metadata`: see [Retrieve by metadata](#retrieve-by-metadata).
 - The answer is grounded only in the retrieved context. Its character (tone, length, format, language; by default the language of the question) follows the collection's **system prompt**, set by admins (collection default, else the tenant's default, else the built-in prompt). This API neither shows nor changes it, and there is no per-request prompt. A custom prompt that drops the no-answer signal makes a "no answer" undetectable: the model then answers in its own words instead of the `422` below. See [The system prompt of answers](./admin_api_endpoints.md#the-system-prompt-of-answers).
 - The backend may return `422` even when the request is syntactically valid, because the model could not produce a grounded answer.
 
@@ -703,6 +705,65 @@ documents from a search of the whole collection.
   fails because the check could not finish. The same root limitation still applies to deleting a document of such an
   index; the permanent fix (a root-independent name stored in each chunk) is planned in
   [the roadmap](./roadmap.md#later).
+
+### Retrieve by metadata
+
+`POST /v1/rag/collections/:collectionId/retrieve` and `.../query` both take an optional `metadata` object: the
+search reads only the chunks whose metadata satisfies it. This is for collections that hold **JSON or JSON Lines
+files** — their records' primitive fields are copied into the chunks' metadata (the collection's JSON mapping says
+which ones); files of every other format carry no metadata a filter could name. Without `metadata` the whole
+collection is searched, as before. It combines freely with `files`: both apply, AND-ed.
+
+```json
+{
+  "question": "What did Smith write about inflation?",
+  "k": 5,
+  "metadata": {
+    "author": "Smith",
+    "year": { "gte": 2020, "lt": 2024 },
+    "kind": { "in": ["article", "paper"] }
+  }
+}
+```
+
+- **A key is a field path of the records** — `author`, `year`, a nested field `author.name` — exactly as the JSON
+  mapping names them; the hashed keys the chunks store them under are the server's translation, never yours. A key
+  that no record carries is not an error: it matches nothing, so the search answers empty. **One database differs:**
+  on **Weaviate** a key that *no chunk of the collection* carries makes the search fail rather than answer empty,
+  because Weaviate resolves a filter's names against the collection's schema and a name no document ever wrote is
+  not in it. A key some chunk carries, filtered to a value none holds, answers empty there as everywhere.
+- **A scalar is the equality shorthand** (`"author": "Smith"`); an object holds operators. `in` takes a non-empty
+  list of scalars — the stored value is one of them. `gt`, `gte`, `lt`, `lte` are a numeric range, one bound or
+  several (`{"gte": 2020, "lt": 2024}`), never mixed with `in` in one condition. Values are strings, numbers or
+  booleans and compare as what they are: the number `2022` does not match the text `"2022"`. A chunk that does not
+  carry the field never matches, whatever the operator. There is no "not" operator: what it means on a chunk that
+  lacks the field differs per database, so the API does not offer it.
+- **A numeric range is exact where the collection holds the field as numbers, and not on two databases where it
+  holds that field as text.** `{"year": {"gte": 2020}}` on a field some records hold as `"2020"`: **Weaviate** refuses
+  the query, so the search fails, and **OpenSearch** compares the values as text, so it also admits the chunks whose
+  text sorts above `"2020"` — extra passages rather than an error. Chroma, Qdrant, pgvector and the in-memory store
+  compare the value's type and admit nothing. Both differences are known and held by an integration test that fails
+  if a database starts answering exactly; neither is fixed, because making them exact means reading the field's type
+  before every filtered search.
+- **The keys are AND-ed** — every condition must hold. At most 8 keys, at most 32 values in one `in` list, string
+  values of 1 to 512 characters and none holding a NUL, and numbers of no greater magnitude than
+  9007199254740991 (`Number.MAX_SAFE_INTEGER`); anything beyond, or a malformed condition, is
+  `400 INVALID_METADATA_FILTER` whose message names the key and the reason. The bounds are not round numbers picked
+  for tidiness: each one is a value the supported databases do not all answer the same way for — one of them fails
+  the search on PostgreSQL, another on Weaviate, and a third is answered by Weaviate with *other* chunks — so the
+  API refuses them. Everything the bounds leave is asked of live Chroma, pgvector, Qdrant, Weaviate and OpenSearch
+  and compared with the reference matcher, and only the two cases above are still answered differently: a numeric
+  range over a text field, and a missing key on Weaviate. A refused value is refused wherever it can sit: as the
+  shorthand, in an `in` list and as a range bound alike.
+- **`k`, the distance threshold, the reranker and hybrid search behave as they do over the whole collection.** The
+  conditions narrow the candidates inside the vector database before the closest passages are taken — exactly like
+  `files` — so the result is the best `k` of the chunks that satisfy them, not the best `k` of the collection
+  filtered afterwards. One honest edge: the keyword half of a hybrid search keeps no metadata in its own index, so
+  its hits are checked when they are loaded — a narrow filter can then fuse *fewer* keyword hits than the limit
+  rather than replacing them, never wrong ones.
+- **A collection indexed before metadata filtering existed** (an OpenSearch one; the other vector databases filter
+  what they already hold) answers `409 METADATA_FILTER_NEEDS_REINDEX` — re-index it and the filter works. The audit
+  log's row of the request records the filter (`details.metadataFilter`), as it does `files`.
 
 ### Reranking
 
