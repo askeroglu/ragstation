@@ -792,5 +792,113 @@
       "contains": "platform duty engineer",
       "record": "esc-api"
     }
+  },
+  {
+    "id": "morph-tr-envanter-base",
+    "question": "Envanter sayımı hangi ayda yapılır?",
+    "expect": {
+      "file": "sistem-kilavuzu.md",
+      "contains": "Kasım ayında yapılır",
+      "section": "Envanter"
+    }
+  },
+  {
+    "id": "morph-tr-envanter-infl",
+    "question": "Envanterde sayım ne zaman yapılır?",
+    "expect": {
+      "file": "sistem-kilavuzu.md",
+      "contains": "Kasım ayında yapılır",
+      "section": "Envanter"
+    }
+  },
+  {
+    "id": "morph-tr-sozlesme-base",
+    "question": "Sözleşme yenileme talepleri ne kadar önce iletilir?",
+    "expect": {
+      "file": "sistem-kilavuzu.md",
+      "contains": "en az 60 gün önce hukuk birimine iletilir",
+      "section": "Sözleşme"
+    }
+  },
+  {
+    "id": "morph-tr-sozlesme-infl",
+    "question": "Sözleşmenin yenilenmesi ne kadar önceden talep edilir?",
+    "expect": {
+      "file": "sistem-kilavuzu.md",
+      "contains": "en az 60 gün önce hukuk birimine iletilir",
+      "section": "Sözleşme"
+    }
+  },
+  {
+    "id": "morph-tr-ariza-base",
+    "question": "Arıza kaydına kaç saat içinde müdahale edilir?",
+    "expect": {
+      "file": "sistem-kilavuzu.md",
+      "contains": "4 saat içinde müdahale eder",
+      "section": "Arıza"
+    }
+  },
+  {
+    "id": "morph-tr-ariza-infl",
+    "question": "Arızaya ne kadar sürede müdahale edilir?",
+    "expect": {
+      "file": "sistem-kilavuzu.md",
+      "contains": "4 saat içinde müdahale eder",
+      "section": "Arıza"
+    }
+  },
+  {
+    "id": "morph-tr-vardiya-base",
+    "question": "Vardiya değişimi ne kadar önceden işlenir?",
+    "expect": {
+      "file": "sistem-kilavuzu.md",
+      "contains": "iki hafta önceden vardiya planına işlenir",
+      "section": "Vardiya"
+    }
+  },
+  {
+    "id": "morph-tr-vardiya-infl",
+    "question": "Vardiyayı değiştirmek için ne kadar önceden haber verilir?",
+    "expect": {
+      "file": "sistem-kilavuzu.md",
+      "contains": "iki hafta önceden vardiya planına işlenir",
+      "section": "Vardiya"
+    }
+  },
+  {
+    "id": "morph-tr-odeme-base",
+    "question": "Ödeme talimatları ayın kaçında teslim edilir?",
+    "expect": {
+      "file": "sistem-kilavuzu.md",
+      "contains": "25'inde muhasebeye teslim edilir",
+      "section": "Ödeme"
+    }
+  },
+  {
+    "id": "morph-tr-odeme-infl",
+    "question": "Ödemeler ayın kaçında muhasebeye iletilir?",
+    "expect": {
+      "file": "sistem-kilavuzu.md",
+      "contains": "25'inde muhasebeye teslim edilir",
+      "section": "Ödeme"
+    }
+  },
+  {
+    "id": "morph-tr-basvuru-base",
+    "question": "Başvuru sonuçları kaç iş günü içinde bildirilir?",
+    "expect": {
+      "file": "sistem-kilavuzu.md",
+      "contains": "10 iş günü içinde adaya bildirilir",
+      "section": "Başvuru"
+    }
+  },
+  {
+    "id": "morph-tr-basvuru-infl",
+    "question": "Başvurunun sonucu ne zaman bildirilir?",
+    "expect": {
+      "file": "sistem-kilavuzu.md",
+      "contains": "10 iş günü içinde adaya bildirilir",
+      "section": "Başvuru"
+    }
   }
 ]

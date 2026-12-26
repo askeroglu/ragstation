@@ -691,6 +691,9 @@ export function createOpenSearchVectorStoreAdapter(runtimeConfig: ResolvedConfig
       // metadata keys are the dynamic-template fields under `metadata` (keyword for strings, double for numbers),
       // which version-2 indexes carry — a version-1 index holds nothing to match them against, so a metadata
       // filter there is the typed re-index error rather than an empty or unfiltered answer.
+      // The file list is validated before any database read: the refusal is the adapter's own rule and must not
+      // depend on the database being reachable — the same order the other adapters keep.
+      if (input.sourcePaths !== undefined) assertSourcePaths(input.sourcePaths);
       const metadataEntries = Object.entries(input.metadata ?? {});
       if (metadataEntries.length > 0) {
         const info = await describe(input.collectionName);
@@ -698,7 +701,6 @@ export function createOpenSearchVectorStoreAdapter(runtimeConfig: ResolvedConfig
       }
       const clauses: Array<Record<string, unknown>> = [];
       if (input.sourcePaths !== undefined) {
-        assertSourcePaths(input.sourcePaths);
         clauses.push({ terms: { sourcePath: [...input.sourcePaths] } });
       }
       const negativeClauses: Array<Record<string, unknown>> = [];

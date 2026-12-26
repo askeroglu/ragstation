@@ -285,6 +285,159 @@ describe("metadata filter at the edges its validation allows", () => {
   });
 });
 
+// ---------------------------------------------------------------------------------------------------------------
+
+/**
+ * One metadata key carrying **different types in different chunks** — the mixed-type row the conformance suite
+ * does not have. What a database does with it is not a filter-syntax question but a storage-model one, and the
+ * probe of `probe-mixedtype-arrays.mts` (run against all five databases, `probe-out-<store>.json`) shows three
+ * different answers:
+ *
+ * - **memory, Chroma, Qdrant, pgvector keep every value as written** and compare type-exactly: `{"m": 5}` admits
+ *   only the chunk whose `m` is the number 5, `{"m": "5"}` only the one whose `m` is the text. They are the
+ *   reference behaviour, asserted probe by probe below.
+ * - **OpenSearch types the field once per collection**, from the first document that carries it (dynamic
+ *   mapping): written number-first, `m` becomes a `double`, the text `"5"` is silently coerced to `5.0` on the
+ *   way in — both rows answer both equality probes — and the text `"abc"`, which does not coerce, **fails its
+ *   write** (`mapper_parsing_exception`). A filter whose list mixes types the mapping cannot parse
+ *   (`{"in": ["5", "abc"]}` on a numeric field) fails the whole search at query time.
+ * - **Weaviate types the property once per class** the same way and is stricter still: the minority-type writes
+ *   are refused at import, yet a cross-type equality literal is coerced at query time — `{"m": "5"}` answered
+ *   the row whose stored `m` is the number 5 — and a mixed-type `in` list errors the search.
+ *
+ * Nothing here is fixed: the strict stores are honestly strict and the type-exact ones honestly exact, and a
+ * collection whose records mix types under one key is itself the smell. The matrix is pinned so a silent change
+ * in any database is noticed, in the same shape as the divergence tables above.
+ */
+describe("mixed-type values under one key", () => {
+  const KM = jsonMetadataKey("m");
+  /** Written in this order, one by one: the order decides the mapping of the schema-typed stores. */
+  const ROWS: Array<{ id: string; written: Record<string, unknown> }> = [
+    { id: "mixed-num-5", written: { [KM]: 5 } },
+    { id: "mixed-text-5", written: { [KM]: "5" } },
+    { id: "mixed-num-7", written: { [KM]: 7 } },
+    { id: "mixed-text-abc", written: { [KM]: "abc" } },
+    { id: "mixed-no-key", written: {} },
+  ];
+  /** The writes each database refuses, in the probe's order. Everyone else takes every row. */
+  const WRITE_REFUSES: Record<string, string[]> = {
+    opensearch: ["mixed-text-abc"],
+    weaviate: ["mixed-text-5", "mixed-text-abc"],
+  };
+  /** The probes and what the type-exact reference answers over the rows as written. */
+  const MIXED_PROBES: Array<{ name: string; metadata: object; reference: string[] }> = [
+    { name: "eq the number 5", metadata: { m: 5 }, reference: ["mixed-num-5"] },
+    { name: "eq the text '5'", metadata: { m: "5" }, reference: ["mixed-text-5"] },
+    { name: "range gte 4 lt 8", metadata: { m: { gte: 4, lt: 8 } }, reference: ["mixed-num-5", "mixed-num-7"] },
+    { name: "in [5, 7]", metadata: { m: { in: [5, 7] } }, reference: ["mixed-num-5", "mixed-num-7"] },
+    { name: "in ['5', 'abc']", metadata: { m: { in: ["5", "abc"] } }, reference: ["mixed-text-5", "mixed-text-abc"] },
+  ];
+  /**
+   * Where a schema-typed store's answer differs from the type-exact reference, per store and probe name:
+   * `error` fails the search; anything else is the answer it gives. OpenSearch coerces the text `"5"` to the
+   * number on the way in, so both equality probes admit both rows and its numeric `in` admits the coerced row
+   * with them. Weaviate loses the minority-type rows at the write, coerces the cross-type literal at the query,
+   * and errors the mixed-type list.
+   */
+  const MIXED_DIVERGES: Record<string, Record<string, "error" | string[]>> = {
+    opensearch: {
+      "eq the number 5": ["mixed-num-5", "mixed-text-5"],
+      "eq the text '5'": ["mixed-num-5", "mixed-text-5"],
+      "range gte 4 lt 8": ["mixed-num-5", "mixed-num-7", "mixed-text-5"],
+      "in [5, 7]": ["mixed-num-5", "mixed-num-7", "mixed-text-5"],
+      "in ['5', 'abc']": "error",
+    },
+    weaviate: {
+      "eq the text '5'": ["mixed-num-5"],
+      "in ['5', 'abc']": "error",
+    },
+  };
+
+  type MixedRun = {
+    store: string;
+    writes: Record<string, "ok" | "error">;
+    probes: Array<{ name: string; answered?: string[]; error?: string }>;
+  };
+  const mixedRuns: MixedRun[] = [];
+
+  async function runMixed(store: string, makeAdapter: () => VectorStoreAdapter): Promise<void> {
+    const adapter = makeAdapter();
+    const name = `rag_default_mixed_${store}_${randomBytes(4).toString("hex")}`;
+    await adapter.createCollection({ name, distanceMetric: "cosine" });
+    const vectors = adapter.vectorStore(name, dummyEmbeddings);
+    try {
+      const writes: Record<string, "ok" | "error"> = {};
+      for (const [index, row] of ROWS.entries()) {
+        try {
+          await vectors.addVectors(
+            [[1, 0, 0]],
+            [new Document({
+              id: row.id,
+              pageContent: `chunk ${row.id}`,
+              metadata: { sourcePath: "/data/a.txt", documentId: `doc-${row.id}`, chunkIndex: index, ...row.written },
+            })],
+            { ids: [row.id] },
+          );
+          writes[row.id] = "ok";
+        } catch {
+          writes[row.id] = "error";
+        }
+      }
+      const probesOut: MixedRun["probes"] = [];
+      for (const probe of MIXED_PROBES) {
+        try {
+          const filter = await adapter.searchFilter({ collectionName: name, metadata: normalizeMetadataFilter(probe.metadata)! });
+          const found = await vectors.similaritySearchVectorWithScore([1, 0, 0], 100, filter);
+          probesOut.push({ name: probe.name, answered: found.map(([document]) => document.id ?? "").sort() });
+        } catch (error) {
+          probesOut.push({ name: probe.name, error: error instanceof Error ? error.message : String(error) });
+        }
+      }
+      mixedRuns.push({ store, writes, probes: probesOut });
+    } finally {
+      await adapter.deleteCollection({ name });
+      await adapter.close?.();
+    }
+  }
+
+  before(async () => {
+    await runMixed("memory", () => createMemoryVectorStoreAdapter());
+    await runMixed(config.vectorStore, () => createVectorStoreAdapter(config));
+  });
+
+  it("the writes each database refuses are the pinned ones, no more and no fewer", () => {
+    for (const run of mixedRuns) {
+      const refused = ROWS.filter((row) => run.writes[row.id] === "error").map((row) => row.id);
+      assert.deepEqual(refused, WRITE_REFUSES[run.store] ?? [], `${run.store}: ${JSON.stringify(run.writes)}`);
+    }
+  });
+
+  it("every probe answers the type-exact reference, or the divergence pinned for that database", () => {
+    const differences: string[] = [];
+    for (const run of mixedRuns) {
+      for (const probe of run.probes) {
+        const reference = MIXED_PROBES.find((entry) => entry.name === probe.name)!.reference;
+        const pinnedAnswer = MIXED_DIVERGES[run.store]?.[probe.name];
+        if (pinnedAnswer === undefined) {
+          // The type-exact expectation, minus the rows a strict store refused at the write: they cannot answer.
+          const refused = WRITE_REFUSES[run.store] ?? [];
+          const expected = reference.filter((id) => !refused.includes(id)).sort();
+          if (probe.error !== undefined || JSON.stringify(probe.answered) !== JSON.stringify(expected)) {
+            differences.push(`${run.store} / ${probe.name}: expected ${JSON.stringify(expected)}, got ${probe.error ? `ERROR ${probe.error}` : JSON.stringify(probe.answered)}`);
+          }
+        } else if (pinnedAnswer === "error") {
+          if (probe.error === undefined) {
+            differences.push(`${run.store} / ${probe.name}: pinned as erroring, answered ${JSON.stringify(probe.answered)} — re-pin it`);
+          }
+        } else if (probe.error !== undefined || JSON.stringify(probe.answered) !== JSON.stringify([...pinnedAnswer].sort())) {
+          differences.push(`${run.store} / ${probe.name}: pinned as ${JSON.stringify(pinnedAnswer)}, got ${probe.error ? `ERROR ${probe.error}` : JSON.stringify(probe.answered)} — re-pin it`);
+        }
+      }
+    }
+    assert.deepEqual(differences, []);
+  });
+});
+
 /** True when this probe's difference is one the divergence tables say the database has and this task leaves. */
 function pinned(store: string, probe: { name: string }): boolean {
   if (probe.name === "range on a text key") return store in TEXT_RANGE_DIVERGES;

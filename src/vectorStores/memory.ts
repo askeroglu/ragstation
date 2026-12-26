@@ -216,8 +216,9 @@ export function createMemoryVectorStoreAdapter(input: { unreachable?: boolean } 
     },
 
     async searchFilter(input) {
-      refuse();
-      // The shape `MemoryVectorStore.similaritySearchVectorWithScore` reads (the one Chroma sends to Chroma).
+      // No `refuse()` here on purpose: the filter is built without touching the database — the shape
+      // `MemoryVectorStore.similaritySearchVectorWithScore` reads (the one Chroma sends to Chroma) — exactly like
+      // the Chroma adapter's own pure builder, validation included. The search it feeds refuses instead.
       return buildChromaStyleFilter(input);
     },
 

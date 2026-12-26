@@ -19,7 +19,8 @@
     "typecheck:test": "tsc -p tsconfig.test.json --noEmit && tsc -p tsconfig.scripts.json --noEmit",
     "test:load": "tsx scripts/loadTest.ts",
     "eval": "tsx --env-file-if-exists=.env scripts/eval.ts",
-    "build:admin-css": "tailwindcss -i admin/tailwind.input.css -o admin/tailwind.css --minify"
+    "build:admin-css": "tailwindcss -i admin/tailwind.input.css -o admin/tailwind.css --minify",
+    "eval:ocr": "tsx --env-file-if-exists=.env scripts/ocr-eval.ts"
   },
   "dependencies": {
     "@huggingface/transformers": "^4.3.2",

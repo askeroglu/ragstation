@@ -158,6 +158,34 @@ export function runVectorStoreConformance(
       await assert.rejects(() => store.delete({ ids: ["x"] }), unreachable);
     });
 
+    it("refuses an invalid file list before any database contact, even on a store that cannot be reached", async (t) => {
+      // `assertSourcePaths` is the adapter's own rule ("every adapter calls it first", src/vectorStores/types.ts),
+      // so the refusal must not depend on the database being reachable: an empty file list is the same validation
+      // error on a live store and on one that cannot be reached — never the unreachable error of a database the
+      // validation should never have touched. The order is uniform across the adapters (P6 of the metadata filter
+      // rounds: OpenSearch read its mapping version before validating until the order was aligned).
+      if (!makeUnreachableAdapter) {
+        t.skip("this store cannot be made unreachable in a test");
+        return;
+      }
+      const adapter = await makeUnreachableAdapter();
+      await assert.rejects(
+        // The metadata condition matters: the database read an adapter makes for it (OpenSearch's mapping
+        // version) is exactly what must not precede the validation, so the refusal is only pinned when both
+        // inputs are present.
+        () => adapter.searchFilter({
+          collectionName: collectionName("unreachable-validation"),
+          sourcePaths: [],
+          metadata: { author: { op: "eq", value: "Smith" } } as never,
+        }),
+        (error: unknown) => {
+          assert.ok(!isVectorStoreUnreachableError(error), `the validation must come before the database, got ${String(error)}`);
+          assert.match(String(error), /at least one file/);
+          return true;
+        },
+      );
+    });
+
     it("a vector that does not fit the collection's dimension is the typed dimension error", async () => {
       const adapter = await makeAdapter();
       const name = collectionName("dimension");

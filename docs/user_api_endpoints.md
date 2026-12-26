@@ -823,6 +823,18 @@ records if it should be filterable.
   compare the value's type and admit nothing. Both differences are known and held by an integration test that fails
   if a database starts answering exactly; neither is fixed, because making them exact means reading the field's type
   before every filtered search.
+- **A field held as numbers in some records and text in others is compared type-exactly on four databases and is
+  a storage-model answer on the other two.** Records of one collection mixing types under one key (`{"m": 5}` in
+  one, `{"m": "5"}` in another): Chroma, Qdrant, pgvector and the in-memory store keep every value as written and
+  compare type-exactly, so `{"m": 5}` admits only the numeric rows. **OpenSearch** types the field once per
+  collection, from the first document written: the text `"5"` then coerces to the number on the way in (both rows
+  answer both equality probes), text that does not coerce fails its write, and an `in` list of the wrong type
+  fails the search. **Weaviate** types the property likewise and refuses the minority-type writes at import, yet
+  coerces a cross-type equality literal at query time, and errors a mixed-type `in` list. None of this is fixed:
+  the type-exact stores are exact, the schema-typed stores are honestly strict, and records that mix types under
+  one key are themselves the smell — the matrix is pinned by the same integration test so a silent change in any
+  database surfaces. Lists as values are a separate matter: the filter's operators are scalar, and no database
+  answers a scalar condition by list membership the same way — the filter is not for them.
 - **The keys are AND-ed** — every condition must hold. At most 8 keys, at most 32 values in one
   `in` or `nin` list, string values of 1 to 512 characters and none holding a NUL, and numbers of no greater
   magnitude than 9007199254740991 (`Number.MAX_SAFE_INTEGER`); anything beyond, or a malformed condition, is
