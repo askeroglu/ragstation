@@ -741,6 +741,21 @@ Without `metadata` the whole collection is searched, as before. It combines free
 }
 ```
 
+```json
+{
+  "question": "What do the current policies say about remote work?",
+  "k": 5,
+  "metadata": {
+    "status": { "ne": "draft" },
+    "kind": { "nin": ["archived", "superseded"] },
+    "ocr": { "ne": true }
+  }
+}
+```
+
+The negations read as written: everything that is not a draft (including records with no `status` at all), none of
+the archived kinds, and only passages no OCR touched.
+
 #### The intrinsic fields
 
 Every collection can be filtered by these, with no re-index — the fields are already stored with every chunk. A
@@ -767,10 +782,12 @@ that the field can never hold is not refused: `"ocr": false` is accepted and mat
 
 Two honest limits of the OCR fields. `ocr` and `ocrConfidence` exist **only** on chunks that were read by OCR — a
 chunk of a text layer carries neither — and `ocr` is only ever `true`, so `"ocr": false` is accepted but matches
-nothing anywhere. "Only the passages that need no OCR" cannot be said yet: it is the "not"/"does not carry the
-field" operator the API does not have (see the roadmap). What can be said: `"ocrConfidence": { "gte": 80 }` reads
-only well-recognised scans, and `"ocr": true` only OCR'd passages. A collection with OCR switched off stores
-neither field at all, so the filter matches nothing there.
+nothing anywhere. "Only the passages that need no OCR" is the negation instead: because `ne` admits a chunk that
+does not carry the field (see the operators below), `"ocr": { "ne": true }` reads exactly the chunks no OCR
+touched. What else can be said: `"ocrConfidence": { "gte": 80 }` reads only well-recognised scans, and
+`"ocr": true` only OCR'd passages. A collection with OCR switched off stores neither field at all, so the positive
+forms match nothing there — and `"ocr": { "ne": true }` matches everything, which is the truth of that collection:
+none of it was read by OCR.
 
 A range on `pageNumber` is over each chunk's **first** page: `"only pages 10 to 20"` (`{"gte": 10, "lte": 20}`)
 admits a chunk starting on page 20 and running onto 21, and not one starting on 9 and ending on 11 — chunks are
@@ -783,16 +800,22 @@ records if it should be filterable.
 - **A key is an intrinsic field's name or a field path of the records** — `pageNumber`, `sourceType`, or `author`,
   `year`, a nested field `author.name` — exactly as the table above and the JSON mapping name them; the hashed keys
   the record fields are stored under are the server's translation, never yours. A key that no chunk carries is not
-  an error: it matches nothing, so the search answers empty. **One database differs:**
+  an error: it matches nothing, so the search answers empty (and a negation of one matches everything, since every
+  chunk is absent-or-different). **One database differs:**
   on **Weaviate** a key that *no chunk of the collection* carries makes the search fail rather than answer empty,
   because Weaviate resolves a filter's names against the collection's schema and a name no document ever wrote is
   not in it. A key some chunk carries, filtered to a value none holds, answers empty there as everywhere.
-- **A scalar is the equality shorthand** (`"author": "Smith"`); an object holds operators. `in` takes a non-empty
-  list of scalars — the stored value is one of them. `gt`, `gte`, `lt`, `lte` are a numeric range, one bound or
-  several (`{"gte": 2020, "lt": 2024}`), never mixed with `in` in one condition. Values are strings, numbers or
-  booleans and compare as what they are: the number `2022` does not match the text `"2022"`. A chunk that does not
-  carry the field never matches, whatever the operator. There is no "not" operator: what it means on a chunk that
-  lacks the field differs per database, so the API does not offer it.
+- **A scalar is the equality shorthand** (`"author": "Smith"`); an object holds operators. `ne` is the negation of
+  one scalar (`{"ne": "draft"}`). `in` takes a non-empty list of scalars — the stored value is one of them; `nin`
+  is its negation. `gt`, `gte`, `lt`, `lte` are a numeric range, one bound or several (`{"gte": 2020, "lt": 2024}`),
+  never mixed with the others in one condition. Values are strings, numbers or booleans and compare as what they
+  are: the number `2022` does not match the text `"2022"`. **The negations are absent-or-different**: a chunk that
+  does not carry the field satisfies `ne`/`nin` (everything is "not a draft" that was never marked one), while the
+  positive operators ask for the field to be there. This is the one rule the five databases had to agree on before
+  "not" could ship, and they do: Chroma, Qdrant, Weaviate and OpenSearch admit such a chunk on their own, pgvector's
+  clauses are written to the same rule, and a shared test checks the rule against all five live databases. There is
+  no separate existence test, on purpose: Chroma has no such operator, so one could not work the same everywhere —
+  and the uses it would serve are exactly what the absent-or-different negations already serve.
 - **A numeric range is exact where the collection holds the field as numbers, and not on two databases where it
   holds that field as text.** This is a record-field case: the intrinsic text fields refuse a range at validation,
   so it cannot arise there. `{"year": {"gte": 2020}}` on a field some records hold as `"2020"`: **Weaviate** refuses
@@ -801,16 +824,16 @@ records if it should be filterable.
   compare the value's type and admit nothing. Both differences are known and held by an integration test that fails
   if a database starts answering exactly; neither is fixed, because making them exact means reading the field's type
   before every filtered search.
-- **The keys are AND-ed** — every condition must hold. At most 8 keys, at most 32 values in one `in` list, string
-  values of 1 to 512 characters and none holding a NUL, and numbers of no greater magnitude than
-  9007199254740991 (`Number.MAX_SAFE_INTEGER`); anything beyond, or a malformed condition, is
+- **The keys are AND-ed** — every condition must hold. At most 8 keys, at most 32 values in one
+  `in` or `nin` list, string values of 1 to 512 characters and none holding a NUL, and numbers of no greater
+  magnitude than 9007199254740991 (`Number.MAX_SAFE_INTEGER`); anything beyond, or a malformed condition, is
   `400 INVALID_METADATA_FILTER` whose message names the key and the reason. The bounds are not round numbers picked
   for tidiness: each one is a value the supported databases do not all answer the same way for — one of them fails
   the search on PostgreSQL, another on Weaviate, and a third is answered by Weaviate with *other* chunks — so the
   API refuses them. Everything the bounds leave is asked of live Chroma, pgvector, Qdrant, Weaviate and OpenSearch
   and compared with the reference matcher, and only the two cases above are still answered differently: a numeric
   range over a text field, and a missing key on Weaviate. A refused value is refused wherever it can sit: as the
-  shorthand, in an `in` list and as a range bound alike.
+  shorthand, in an `in` or `nin` list and as a range bound alike.
 - **`k`, the distance threshold, the reranker and hybrid search behave as they do over the whole collection.** The
   conditions narrow the candidates inside the vector database before the closest passages are taken — exactly like
   `files` — so the result is the best `k` of the chunks that satisfy them, not the best `k` of the collection

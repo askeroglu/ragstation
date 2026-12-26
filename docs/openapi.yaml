@@ -4510,18 +4510,24 @@ components:
         (`author`, `year`, a nested field `author.name` — the paths the collection's jsonMapping copies into
         metadata, never the hashed keys they are stored under). A name that is both is the intrinsic field. Every
         key is one condition, the keys AND-ed. A scalar value is the equality shorthand (`{"author":
-        "Smith"}`); an object holds operators: `in` (a non-empty list of scalars: the stored value is one of them),
-        `gt`/`gte`/`lt`/`lte` (a numeric range, one bound or several — mixed with each other but never with `in`).
-        Values are strings, numbers or booleans, compared as what they are: a number does not match its text. The
+        "Smith"}`); an object holds operators: `ne` (the negation of one scalar), `in` (a non-empty list of
+        scalars: the stored value is one of them), `nin` (its negation), `gt`/`gte`/`lt`/`lte` (a numeric range,
+        one bound or several — mixed with each other but never with the others). The negations are
+        absent-or-different: a chunk that does not carry the field satisfies `ne`/`nin`, which is what makes
+        `{"ocr": {"ne": true}}` the filter for passages no OCR touched; the positive operators ask for the field
+        to be there. This is every database's own behaviour, verified against the live servers; there is no
+        separate existence operator because Chroma has none, so one could not work the same everywhere. Values are
+        strings, numbers or booleans, compared as what they are: a number does not match its text. The
         intrinsic fields have fixed types, and a condition of the wrong type is refused rather than answered
         wrongly: a range on a text field (`section`, `sheet`, `recordId`, `sourceType`) or on
         `ocr`, and a scalar whose type is not the field's (`"pageNumber": "5"`). A
-        chunk that does not carry the field never matches its condition, and a condition that no chunk satisfies
-        answers an empty search, not an error — filtering by a field the records do not have is a valid search.
+        chunk that does not carry the field never matches a positive condition, and a condition that no chunk
+        satisfies answers an empty search, not an error — filtering by a field the records do not have is a valid
+        search.
         The one exception is Weaviate, where a field no chunk of the collection carries fails the search: the
         database resolves a filter's names against its own schema, and a name no object ever wrote is not there.
-        At most 8 keys, at most 32 values in one `in` list, string values of 1 to 512 characters and no NUL in
-        one, and a number of no greater magnitude than 9007199254740991; anything else is 400
+        At most 8 keys, at most 32 values in one `in` or `nin` list, string values of 1 to 512 characters and no
+        NUL in one, and a number of no greater magnitude than 9007199254740991; anything else is 400
         INVALID_METADATA_FILTER, whose message names the key and the reason. The bounds are not arbitrary: each of
         them is a value one supported database answers differently for — it fails the search, or answers with other
         chunks — so those values are refused on all five. Everything else was asked of live Chroma, pgvector,
@@ -4539,12 +4545,13 @@ components:
         /v1/rag/mcp) is this same filter, with the same validation and the same errors.
       additionalProperties:
         description: >-
-          One condition of one field path: a scalar for equality, or an object of operators (`in` with a list,
-          or the numeric range bounds `gt`/`gte`/`lt`/`lte`).
+          One condition of one field path: a scalar for equality, or an object of operators (`ne` with a scalar,
+          `in`/`nin` with a list, or the numeric range bounds `gt`/`gte`/`lt`/`lte`).
       example:
         author: "Smith"
         year: { gte: 2020, lt: 2024 }
         kind: { in: ["article", "paper"] }
+        status: { ne: "draft" }
         sourceType: "jsonl"
         recordId: { in: ["esc-101", "esc-102"] }
     RetrieveRequest:
