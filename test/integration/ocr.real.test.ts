@@ -3,17 +3,16 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { after, describe, it } from "node:test";
-import { config } from "../../src/config.js";
-import { fileFormatFor } from "../../src/ingestion/formats.js";
-import { loadFileDocuments } from "../../src/ingestion/pipeline.js";
-import { readImage } from "../../src/ingestion/readers/image.js";
-import { readPdf } from "../../src/ingestion/readers/pdf.js";
-import { closeOcrWorkers, OCR_LOW_CONFIDENCE } from "../../src/ocr/tesseract.js";
 import { Document } from "@langchain/core/documents";
 import type { EmbeddingsInterface } from "@langchain/core/embeddings";
+import { config } from "../../src/config.js";
 import { splitDocumentsInProcess } from "../../src/ingestion/chunking.js";
-import { sourceTypeForExtension } from "../../src/ingestion/pipeline.js";
+import { fileFormatFor } from "../../src/ingestion/formats.js";
+import { loadFileDocuments, sourceTypeForExtension } from "../../src/ingestion/pipeline.js";
+import { readImage } from "../../src/ingestion/readers/image.js";
+import { readPdf } from "../../src/ingestion/readers/pdf.js";
 import { normalizeMetadataFilter } from "../../src/metadataFilter.js";
+import { closeOcrWorkers, OCR_LOW_CONFIDENCE } from "../../src/ocr/tesseract.js";
 import { createMemoryVectorStoreAdapter } from "../../src/vectorStores/memory.js";
 
 const ocr = () => ({ languages: ["eng", "tur"], cacheDir: path.join(config.embedding.cacheDir, "ocr") });
@@ -111,7 +110,7 @@ describe("real OCR", () => {
     const files = ["scanned-travel-guide.pdf", "welcome.txt"];
     const rows: Array<{ file: string; chunk: Document }> = [];
     for (const file of files) {
-      const extension = file.slice(file.lastIndexOf("."));
+      const extension = path.extname(file);
       const loaded = await loadFileDocuments({
         filePath: corpus(file),
         extension,
@@ -140,13 +139,15 @@ describe("real OCR", () => {
       embedQuery: async () => [0],
     } as unknown as EmbeddingsInterface);
     const vectors = rows.map((_, index) => rows.map((_, other) => (other === index ? 1 : 0)));
-    await store.addVectors(vectors, rows.map((row) => row.chunk), { ids: rows.map((_, index) => `chunk-${index}`) });
+    // One id per row, which the store hands back with every hit: the only key that tells two chunks of one
+    // document apart, a chunk carrying no `chunkIndex` of its own (the index build is what assigns that).
+    const ids = rows.map((_, index) => `chunk-${index}`);
+    await store.addVectors(vectors, rows.map((row) => row.chunk), { ids });
     const search = async (metadata: unknown) => {
       const normalized = normalizeMetadataFilter(metadata);
       const filter = await adapter.searchFilter({ collectionName: name, ...(normalized ? { metadata: normalized } : {}) });
       const found = await store.similaritySearchVectorWithScore(rows.map(() => 0.5), rows.length, filter);
-      return found.map(([document]) => rows.findIndex((row) => row.chunk.metadata.chunkIndex === document.metadata.chunkIndex
-        && row.chunk.metadata.documentId === document.metadata.documentId));
+      return found.map(([document]) => ids.indexOf(document.id ?? ""));
     };
 
     const ocrd = await search({ ocr: true });
