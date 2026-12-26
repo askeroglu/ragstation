@@ -39,6 +39,13 @@ async function ingestFiles(files: string[]): Promise<ChunkRow[]> {
     const sourceType = sourceTypeForExtension(extension);
     assert.ok(sourceType, file);
     const { documents, warnings } = await loadFileDocuments({ filePath, extension, sourceType });
+    if (OCR_OFF_EMPTY_FILES.includes(file)) {
+      // A scanned PDF and a bare image with OCR off warn and give no text: their chunks simply never exist,
+      // which is what the OCR provenance filters below rely on.
+      assert.ok(warnings.length > 0, `${file}: with OCR off it warns`);
+      assert.equal(documents.length, 0, `${file}: with OCR off there is nothing to index`);
+      continue;
+    }
     assert.equal(warnings.length, 0, `${file}: ${warnings.map((warning) => warning.message).join("; ")}`);
     const chunks = await splitDocumentsInProcess(documents, { chunkSize: 1000, chunkOverlap: 200 });
     assert.ok(chunks.length > 0, `${file}: no chunks`);
@@ -47,8 +54,19 @@ async function ingestFiles(files: string[]): Promise<ChunkRow[]> {
   return rows;
 }
 
+/** Files that need OCR to give any text at all: with it off — as this test reads them — they warn and stay unindexed. */
+const OCR_OFF_EMPTY_FILES = ["scanned-travel-guide.pdf", "saha-notu.png"];
+
 describe("the intrinsic metadata fields, from real files to a filtered search", () => {
-  const files = ["employee-handbook.pdf", "office-locations.xlsx", "izin-politikasi.md", "service-escalations.jsonl", "price-list.csv"];
+  const files = [
+    "employee-handbook.pdf",
+    "office-locations.xlsx",
+    "izin-politikasi.md",
+    "service-escalations.jsonl",
+    "price-list.csv",
+    "sales-kickoff.pptx",
+    ...OCR_OFF_EMPTY_FILES,
+  ];
 
   async function indexedStore() {
     const rows = await ingestFiles(files);
@@ -57,13 +75,15 @@ describe("the intrinsic metadata fields, from real files to a filtered search", 
     const store = adapter.vectorStore(COLLECTION, dummyEmbeddings);
     // Orthogonal vectors, one per chunk: the ranking is a fixed order, so only the filter decides what comes back.
     const vectors = rows.map((_, index) => rows.map((_, other) => (other === index ? 1 : 0)));
-    await store.addVectors(vectors, rows.map((row) => row.chunk), { ids: rows.map((_, index) => `chunk-${index}`) });
+    // One id per row, and the store hands it back with every hit: the only key that tells two chunks of one
+    // document apart, a chunk carrying no `chunkIndex` of its own (the index build is what assigns that).
+    const ids = rows.map((_, index) => `chunk-${index}`);
+    await store.addVectors(vectors, rows.map((row) => row.chunk), { ids });
     const search = async (metadata: unknown) => {
       const normalized = normalizeMetadataFilter(metadata);
       const filter = await adapter.searchFilter({ collectionName: COLLECTION, ...(normalized ? { metadata: normalized } : {}) });
       const results = await store.similaritySearchVectorWithScore(rows.map(() => 0.5), rows.length, filter);
-      return results.map(([document]) => rows.findIndex((row) => row.chunk.metadata.documentId === document.metadata.documentId
-        && row.chunk.metadata.chunkIndex === document.metadata.chunkIndex));
+      return results.map(([document]) => ids.indexOf(document.id ?? ""));
     };
     return { rows, search };
   }
@@ -132,6 +152,56 @@ describe("the intrinsic metadata fields, from real files to a filtered search", 
     const recordHits = await search({ recordId });
     assert.ok(recordHits.length > 0);
     assert.ok(recordHits.every((index) => rows[index]!.chunk.metadata.recordId === recordId));
+  });
+
+  it("the presentation chunks carry their slideNumber, and the filter selects one slide", async () => {
+    const { rows, search } = await indexedStore();
+    const deck = rows.filter((row) => row.file === "sales-kickoff.pptx");
+    assert.ok(deck.length > 1, "the corpus deck is chunked into several slides, so a range can cut it");
+    for (const { chunk } of deck) assert.equal(typeof chunk.metadata.slideNumber, "number", "a number, as the validation promises");
+    const slide = deck[0]!.chunk.metadata.slideNumber as number;
+    const hits = await search({ slideNumber: slide });
+    assert.ok(hits.length > 0);
+    assert.ok(hits.every((index) => rows[index]!.file === "sales-kickoff.pptx"), "no other format has slides");
+    assert.ok(hits.every((index) => rows[index]!.chunk.metadata.slideNumber === slide));
+    // A range over the deck — "up to the middle slide" — admits the early slides and leaves the rest out.
+    const middle = deck[Math.floor(deck.length / 2)]!.chunk.metadata.slideNumber as number;
+    const upTo = await search({ slideNumber: { lte: middle } });
+    const expected = rows.flatMap((row, index) => (row.file === "sales-kickoff.pptx" && (row.chunk.metadata.slideNumber as number) <= middle ? [index] : []));
+    assert.ok(upTo.length > 0, "the early slides are in");
+    assert.ok(upTo.length < deck.length, "the later slides are out");
+    assert.deepEqual([...upTo].sort((left, right) => left - right), expected, "and they are exactly the deck's own early chunks");
+  });
+
+  it("a chunk that spans pages carries pageEnd, and the range answers on it", async () => {
+    const { rows, search } = await indexedStore();
+    const handbook = rows.filter((row) => row.file === "employee-handbook.pdf");
+    const spanning = handbook.filter((row) => typeof row.chunk.metadata.pageEnd === "number" && row.chunk.metadata.pageEnd !== row.chunk.metadata.pageNumber);
+    assert.ok(spanning.length > 0, "the handbook has chunks spanning pages — the field the filter names");
+    for (const { chunk } of spanning) assert.equal(typeof chunk.metadata.pageEnd, "number");
+    // The last spanning chunk, not the first: a document's chunks share one `documentId`, so the span asked for has
+    // to name a chunk the store can point at on its own.
+    const span = spanning[spanning.length - 1]!.chunk.metadata;
+    const hits = await search({ pageNumber: span.pageNumber, pageEnd: span.pageEnd });
+    const carrying = rows.flatMap((row, index) => (row.chunk.metadata.pageNumber === span.pageNumber && row.chunk.metadata.pageEnd === span.pageEnd ? [index] : []));
+    assert.ok(carrying.length > 0, "the corpus has a chunk with this span");
+    assert.deepEqual([...hits].sort((left, right) => left - right), carrying, "the exact span selects exactly the chunks that carry it");
+  });
+
+  it("the files OCR would read carry no ocr fields with OCR off, so the provenance filter behaves honestly", async () => {
+    const { rows, search } = await indexedStore();
+    assert.equal(rows.filter((row) => OCR_OFF_EMPTY_FILES.includes(row.file)).length, 0, "nothing of them is indexed");
+    for (const { chunk } of rows) {
+      assert.equal(chunk.metadata.ocr, undefined, "no chunk of a text-layer corpus is OCR-marked");
+      assert.equal(chunk.metadata.ocrConfidence, undefined);
+    }
+    // The honest consequence the docs describe: `"ocr": true` matches nothing here, and the text layer —
+    // every chunk — is `{"ocr": {"ne": true}}`. The positive half, real OCR'd chunks passing the same wiring,
+    // is in test/integration/ocr.real.test.ts, because the real engine downloads its language data once.
+    assert.equal((await search({ ocr: true })).length, 0);
+    const everything = await search({ ocr: { ne: true } });
+    assert.equal(everything.length, rows.length, "absent-or-different: every chunk is the text layer");
+    assert.equal((await search({ ocrConfidence: { gte: 0 } })).length, 0, "no chunk carries the confidence either");
   });
 
   it("an intrinsic field and a record's own field AND-ed in one filter", async () => {
