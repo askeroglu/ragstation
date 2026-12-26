@@ -853,7 +853,7 @@ records if it should be filterable.
 
 ### MMR diversity
 
-An admin can turn on MMR diversity per collection ([MMR diversity](./admin_api_endpoints.md#mmr-diversity)). The vector search often finds the best passage several times in near-identical chunks (overlapping neighbours, repeated paragraphs), and then the first `k` passages say little more than the first one. Maximal Marginal Relevance re-picks the candidates the search already fetched, so the first `k` are not near-copies of one passage. It applies at once, with no re-index; a collection without it is unchanged and has none of these fields. A client that reads the response strictly should accept `mmr`.
+An admin can turn on MMR diversity per collection ([MMR diversity](./admin_api_endpoints.md#mmr-diversity)). The vector search often finds the best passage several times in near-identical chunks (overlapping neighbours, repeated paragraphs), and then the first `k` passages say little more than the first one. Maximal Marginal Relevance re-picks the candidates the search already fetched, so the first `k` are not near-copies of one passage. Both `retrieve` and `query` do it. It applies at once, with no re-index; a collection without it is unchanged and has none of these fields. A client that reads the response strictly should accept `mmr`.
 
 - How a search runs, for example with `k` 5:
   1. The search fetches the 15 closest chunks (three times `k`, or three times `rerankCandidates` with a reranker, at most 150) and leaves out repeated texts and chunks beyond the distance threshold, as it always did.
@@ -941,6 +941,7 @@ Every `retrieve` and `query` response has `timings` (milliseconds), so a client 
 | `embeddingMs` | Embedding the question. Close to 0 when the same question was asked before and the answer came from the server's query-embedding cache: then nothing waited and nothing was embedded, so there is no `queued` and no `embedding` stage either ([concurrency.md](./concurrency.md#what-you-can-rely-on)) |
 | `searchMs` | The vector search in the vector store |
 | `keywordSearchMs` | The keyword search, loading the passages only it found and merging the two rankings; only when the collection has hybrid search ([Hybrid search](#hybrid-search)) |
+| `mmrMs` | Reading the candidates' stored vectors back and re-picking them; only when the collection has MMR diversity on ([MMR diversity](#mmr-diversity)) |
 | `rerankMs` | Scoring the passages with the reranker; only when the collection has one |
 | `neighboursMs` | Loading the neighbouring passages; only when the collection has them on ([Neighbouring passages](#neighbouring-passages)) |
 | `generationQueueMs` | `query` only: waiting in RAGStation's queue for the chat service (more requests than its `maxParallelRequests`) |
