@@ -827,7 +827,7 @@ records if it should be filterable.
   pgvector, Qdrant and OpenSearch compare the value as it is. Weaviate indexes a text field by its words — case
   folded, order and separators lost — and equality there is "the value has every word of the filter's": probing
   `{"section": "Alpha > Beta"}` against a collection holding both that path and `Beta > Alpha` admits both, and a
-  longer path such as `Alpha > Beta > Gamma` as well. Single-word values compare exactly there as everywhere;
+  longer path such as `Alpha > Beta > Gamma` as well. A single-word value compares exactly there except for case, which Weaviate folds;
   numbers and booleans are exact on all five. Pinned by the same integration test; making it exact means
   re-indexing the collection into properties declared with whole-value tokenization, which is a design decision
   not yet taken.
