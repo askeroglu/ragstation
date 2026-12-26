@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { describe, it, mock } from "node:test";
+import { ChatOpenAICompletions } from "@langchain/openai";
 import { config } from "../src/config.js";
 import { BuiltinEmbeddings } from "../src/embeddings/builtin.js";
 import { fakeVectorStoreAdapter } from "./helpers/fakeVectorStore.js";
-import { retrieveSources } from "../src/rag.js";
+import { answerQuestion, retrieveSources } from "../src/rag.js";
 import { DEFAULT_RERANK_CANDIDATES } from "../src/reranking/models.js";
 
 // The query embedding is stubbed: these tests never download the built-in model. It points along x, like the
@@ -156,5 +157,46 @@ describe("retrieveSources with MMR diversity", () => {
     assert.equal(result.sources[1]!.content, "text diverse");
     assert.equal(result.sources[2]!.content, "text b", "the vectorless passage fills after the picks");
     assert.equal(result.sources.length, 3);
+  });
+});
+
+// answerQuestion builds its own timings object from the retrieval's (src/rag.ts, `QueryTimings`), so a step the
+// retrieval reports has to be copied there too or /query never answers it.
+const CHAT = {
+  chatTarget: {
+    source: "tenant" as const,
+    serviceId: "llm-1",
+    model: "test-model",
+    connection: { serviceId: "llm-1", baseUrl: "http://chat.test/v1", apiKey: "secret-key-123", version: "v1" },
+  },
+};
+
+const searchedAdapter = () => fakeVectorStoreAdapter({
+  count: PASSAGES.length,
+  search: () => vectorOrder(),
+  storedVectors: storedVectors(),
+});
+
+describe("MMR diversity in answerQuestion", () => {
+  it("carries the re-picking's time into the query timings", async (t) => {
+    t.mock.method(ChatOpenAICompletions.prototype, "invoke", async () => ({ content: "An answer." }) as any);
+    const result = await answerQuestion("q", {
+      collectionName: "mmr-collection", ...EMBEDDING, collectionVerified: true,
+      runtimeConfig, ...CHAT, mmr: {},
+      vectorStoreAdapter: searchedAdapter(),
+    });
+    assert.equal(result.mmr?.applied, true, "the answer's search re-picks too");
+    assert.equal(typeof result.timings?.mmrMs, "number", "the query timings carry the step the retrieval measured");
+    assert.ok(result.timings!.mmrMs! <= result.timings!.totalMs);
+  });
+
+  it("has no mmrMs in the query timings without MMR", async (t) => {
+    t.mock.method(ChatOpenAICompletions.prototype, "invoke", async () => ({ content: "An answer." }) as any);
+    const result = await answerQuestion("q", {
+      collectionName: "mmr-collection", ...EMBEDDING, collectionVerified: true,
+      runtimeConfig, ...CHAT,
+      vectorStoreAdapter: searchedAdapter(),
+    });
+    assert.equal("mmrMs" in result.timings!, false);
   });
 });

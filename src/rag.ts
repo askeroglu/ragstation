@@ -1631,6 +1631,8 @@ export async function answerQuestion(question: string, options: {
   onStage?: StageListener;
   /** See retrieveSources: the physical collection was already checked. */
   collectionVerified?: boolean;
+  /** See retrieveSources: the collection's MMR diversity. */
+  mmr?: MmrSettings;
   /** See retrieveSources: the collection's reranker. */
   rerank?: RerankSettings;
   rerankRunner?: RerankRunner;
@@ -1656,6 +1658,8 @@ export async function answerQuestion(question: string, options: {
   thresholdLeftOut?: number;
   nearestLeftOutDistance?: number;
   sources: RagSource[];
+  /** Only when the collection has MMR on. */
+  mmr?: MmrInfo;
   /** Only when the collection has a reranker. */
   rerank?: RerankInfo;
   /** Only when the collection has hybrid search. */
@@ -1712,6 +1716,7 @@ export async function answerQuestion(question: string, options: {
       audit: options.audit,
       onStage: reportStage,
       collectionVerified: options.collectionVerified,
+      mmr: options.mmr,
       rerank: options.rerank,
       rerankRunner: options.rerankRunner,
       hybrid: options.hybrid,
@@ -1894,6 +1899,7 @@ export async function answerQuestion(question: string, options: {
       embeddingMs: retrieval.timings.embeddingMs,
       searchMs: retrieval.timings.searchMs,
       ...(retrieval.timings.keywordSearchMs !== undefined ? { keywordSearchMs: retrieval.timings.keywordSearchMs } : {}),
+      ...(retrieval.timings.mmrMs !== undefined ? { mmrMs: retrieval.timings.mmrMs } : {}),
       ...(retrieval.timings.rerankMs !== undefined ? { rerankMs: retrieval.timings.rerankMs } : {}),
       ...(neighboursMs !== undefined ? { neighboursMs } : {}),
       generationQueueMs: generationBeganAt - generationQueuedAt,
@@ -1956,6 +1962,7 @@ export async function answerQuestion(question: string, options: {
       distanceScoreThreshold: retrieval.distanceScoreThreshold,
       ...leftOutFields,
       sources: responseSources,
+      ...(retrieval.mmr ? { mmr: retrieval.mmr } : {}),
       ...(retrieval.rerank ? { rerank: retrieval.rerank } : {}),
       ...(retrieval.keyword ? { keyword: retrieval.keyword } : {}),
       ...(neighbourInfo ? { neighbours: neighbourInfo } : {}),
