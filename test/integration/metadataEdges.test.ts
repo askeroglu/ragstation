@@ -195,7 +195,8 @@ const TEXT_RANGE_DIVERGES: Record<string, "error" | "wrong answers"> = {
 /**
  * Equality of a **multi-word text value**. The reference — and the four other databases — admit exactly the
  * chunk whose stored value it is. **Weaviate does not**: a metadata key becomes a text property with the default
- * word tokenization (only `sourcePath` is declared with `field` tokenization, so a whole path is one token), and
+ * word tokenization (of the text properties `createCollection` declares, only `chunkId`, `sourcePath` and
+ * `documentId` are declared with `field` tokenization, so a whole path or id is one token), and
  * `Equal` on a word-tokenized property is "every query token present in the value" — case-folded, order lost,
  * separators lost, and a longer value whose tokens are a superset admitted as well. Probed live: of the chunks
  * carrying `Alpha > Beta`, `Beta > Alpha`, `Alpha Beta` and `Alpha > Beta > Gamma`, the equality
