@@ -503,7 +503,7 @@ A collection can re-pick its search results by Maximal Marginal Relevance, so th
 | `mmr` | `true` re-picks the over-fetched candidates; omitted on create = off. |
 | `mmrLambda` | 0-1, relevance against diversity: 1 keeps the vector order, 0 only counts diversity; `null` = the default 0.5 (`GET /v1/admin/server-info` `mmr.defaultLambda`). Out of range is `400 INVALID_REQUEST_BODY`. |
 
-- The candidates' own vectors are read back from the vector store at search time (one read of at most 150 rows, `timings.mmrMs`); nothing is embedded again and the index does not change.
+- The candidates' own vectors are read back from the vector store at search time (one read of the candidates the search kept — at most 150, or up to twice that when a hybrid search's fusion left more; `timings.mmrMs`); nothing is embedded again and the index does not change.
 - With a reranker the re-picked passages are the pool it scores (its `rerankCandidates` of them), so the reranker orders a varied set instead of variations of one passage.
 - It is off for new collections: whether it becomes the default is a measurement question (the evaluation corpus compares hit rates against passage diversity), not a settings one.
 
