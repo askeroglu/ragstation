@@ -10,6 +10,7 @@
  * escapes are a security boundary: a name must never break out of a string, a page element or the prompt's values.
  */
 
+import { MAX_RETRIEVAL_K } from "../config.js";
 import type { Notice } from "../http/accessKeyText.js";
 import { MCP_TOOL_NAMES } from "../mcp/toolNames.js";
 
@@ -178,6 +179,25 @@ const WIDGET_STYLE = `
 .rs-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
 `.trim();
 
+/**
+ * The widget's source-location helper, kept apart so the test can run the code the widget embeds: the place a
+ * passage is in its file, in the words the API's own docs and the admin panel's Try it use
+ * (admin/js/views/playground.js, describeSourceLocation). A source carries only the fields of its format, so the
+ * line is empty for a text file and never invents a location.
+ */
+export const WIDGET_SOURCE_LOCATION_SCRIPT = String.raw`
+  function sourceLocation(source) {
+    var parts = [];
+    if (source.pageNumber) parts.push(source.pageEnd ? "pages " + source.pageNumber + "-" + source.pageEnd : "page " + source.pageNumber);
+    if (source.slideNumber) parts.push("slide " + source.slideNumber);
+    if (source.sheet) parts.push("sheet " + source.sheet);
+    if (source.rowStart) parts.push(source.rowEnd && source.rowEnd !== source.rowStart ? "rows " + source.rowStart + "-" + source.rowEnd : "row " + source.rowStart);
+    if (source.recordId) parts.push("record " + source.recordId);
+    if (source.section) parts.push("section " + source.section);
+    return parts.join(", ");
+  }
+`;
+
 /** The widget's script (the same for every collection; its settings come before it). */
 const WIDGET_SCRIPT = String.raw`
   var host = document.getElementById(ROOT_ID);
@@ -304,7 +324,7 @@ const WIDGET_SCRIPT = String.raw`
   function fileName(path) {
     return (path || "").replace(/^.*[\\/]/, "") || "document";
   }
-
+${WIDGET_SOURCE_LOCATION_SCRIPT}
   function addSources(message, sources) {
     if (!sources || sources.length === 0) return;
     var list = document.createElement("ol");
@@ -313,9 +333,11 @@ const WIDGET_SCRIPT = String.raw`
       var item = document.createElement("li");
       var name = document.createElement("strong");
       name.textContent = fileName(source.sourcePath);
+      // Where the passage is in its file, when the source says: the file name alone is a poor citation.
+      var location = sourceLocation(source);
       var text = source.content || "";
       item.appendChild(name);
-      item.appendChild(document.createTextNode(" " + (text.length > 300 ? text.slice(0, 300) + "..." : text)));
+      item.appendChild(document.createTextNode(" " + (location ? location + " — " : "") + (text.length > 300 ? text.slice(0, 300) + "..." : text)));
       list.appendChild(item);
     });
     message.appendChild(list);
@@ -396,6 +418,8 @@ function javascriptFunction(input: CollectionSnippetInput, key: string): string 
     : "";
   return `// Ask the ${commentText(JSON.stringify(input.displayName))} collection of RAGStation.
 // Works in browsers (on a website allowed for the key) and in Node.js 18+.
+// ${moreOptionsComment(input.mode)}
+// ${commentText(API_REFERENCE_LINE)}
 const RAGSTATION_URL = ${jsString(input.baseUrl)};
 const COLLECTION_ID = ${jsString(input.collectionId)};
 const ACCESS_KEY = ${jsString(key)};
@@ -432,6 +456,110 @@ ${result}
 `;
 }
 
+/**
+ * The options `/retrieve` and `/query` take beyond the question, in the order the request schema names them: the
+ * curl sample shows each one, and the drift guard (test/snippets.test.ts) reads the same list from the route's
+ * schema and checks that the sample mentions all of it.
+ */
+type RequestOptions = {
+  /** The JSON the commented body carries for this option. */
+  example: unknown;
+  /** What it does, in the words of the API reference; the lines after the first are wrapped under it. */
+  what: string[];
+};
+
+const FILES_OPTION: RequestOptions = {
+  example: ["a.md", "reports/2026/"],
+  what: [
+    "only these documents or folders, by the names of the collection's document list",
+    "(a name with a trailing slash is a folder); at most as many as the *Files per search* setting allows",
+  ],
+};
+const METADATA_OPTION: RequestOptions = {
+  example: { pageNumber: { gte: 30, lte: 45 } },
+  what: [
+    "only the passages carrying these fields: the place in the file (pageNumber, slideNumber, section,",
+    "sheet, rowStart), the file's kind (sourceType), OCR (ocr), or the JSON records' own fields",
+  ],
+};
+
+const REQUEST_OPTIONS: Record<SnippetMode, Record<string, RequestOptions>> = {
+  retrieve: {
+    k: {
+      example: 5,
+      what: [`how many passages to return, 1-${MAX_RETRIEVAL_K} (the collection's own number when left out)`],
+    },
+    files: FILES_OPTION,
+    metadata: METADATA_OPTION,
+  },
+  // /query has no k: it takes as many passages as the answer needs.
+  query: {
+    files: FILES_OPTION,
+    metadata: METADATA_OPTION,
+  },
+};
+
+/**
+ * One line of the curl sample's comments. Every value in a comment goes through `commentText`, so a collection name
+ * or a key cannot end the comment line or move a terminal's cursor when the sample is pasted.
+ */
+function shellComment(line: string): string {
+  return `# ${commentText(line)}`;
+}
+
+/** Every option beyond the question, by name, in the order the request schema names them. */
+function requestOptionsOf(mode: SnippetMode): string[] {
+  return Object.keys(REQUEST_OPTIONS[mode]);
+}
+
+/** The same list in words, for a comment in a sample: "k, files and metadata". */
+function requestOptionsInWords(mode: SnippetMode): string {
+  const names = requestOptionsOf(mode);
+  return names.length < 2 ? names.join(" and ") : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+}
+
+/**
+ * The one line the JavaScript and the Python samples carry: both hand the whole response to the caller's own code
+ * and are for a developer who will extend them, so they name the options the sample does not send and point at the
+ * reference instead of copying it. The curl sample shows them as a commented command (commentedOptionsCommand).
+ */
+function moreOptionsComment(mode: SnippetMode): string {
+  return commentText(`The endpoint takes ${requestOptionsInWords(mode)} beside the question, all optional; this sample sends only the question.`);
+}
+
+const API_REFERENCE_LINE = "Every option and every field of the answer: docs/user_api_endpoints.md in the RAGStation repository.";
+
+/**
+ * The request options as a commented second command: the same call with every option the endpoint takes beyond the
+ * question, each with a short example. It is commented because the working command above must stay the one a user
+ * pastes and runs; these lines are there to be read and then edited into it.
+ */
+function commentedOptionsCommand(input: CollectionSnippetInput, key: string): string {
+  const options = REQUEST_OPTIONS[input.mode];
+  const body: Record<string, unknown> = { question: EXAMPLE_QUESTION };
+  const explained: string[] = [];
+  for (const [name, option] of Object.entries(options)) {
+    body[name] = option.example;
+    // The name in its own column, the wrapping lines under the text.
+    explained.push(...option.what.map((line, index) => shellComment(index === 0 ? `   ${name.padEnd(10)}${line}` : `   ${" ".repeat(10)}${line}`)));
+  }
+  // The commented command carries the address and the key exactly as the working one does, quoted the same way, so
+  // the lines work when their leading "# " is removed.
+  const command = [
+    `curl -sS -X POST ${shellQuote(endpoint(input))} \\`,
+    `  -H ${shellQuote(`Authorization: Bearer ${key}`)} \\`,
+    `  -H 'Content-Type: application/json' \\`,
+    `  -d ${shellQuote(JSON.stringify(body))}`,
+  ].map(shellComment);
+  return [
+    shellComment(`The same request with the options /${input.mode} takes beyond the question (all of them optional;`),
+    shellComment("the command above works without any of them):"),
+    ...command,
+    ...explained,
+    shellComment(API_REFERENCE_LINE),
+  ].join("\n");
+}
+
 function curlCommand(input: CollectionSnippetInput, key: string): string {
   const other: SnippetMode = input.mode === "query" ? "retrieve" : "query";
   const otherNote = other === "retrieve"
@@ -445,6 +573,10 @@ ${queryNote}curl -sS -X POST ${shellQuote(endpoint(input))} \\
   -H ${shellQuote(`Authorization: Bearer ${key}`)} \\
   -H 'Content-Type: application/json' \\
   -d ${shellQuote(JSON.stringify({ question: EXAMPLE_QUESTION }))}
+
+${commentedOptionsCommand(input, key)}
+${shellComment("For the stages of the search as they happen, add -H 'Accept: text/event-stream' to a command above:")}
+${shellComment("the answer then comes as one event per stage instead of one JSON body at the end.")}
 
 ${otherNote}
 # ${commentText(endpoint(input, other))}
@@ -527,6 +659,8 @@ RAGSTATION_URL = ${pyString(input.baseUrl)}
 COLLECTION_ID = ${pyString(input.collectionId)}
 # Better: keep the key out of the code and set RAGSTATION_ACCESS_KEY in the environment.
 ACCESS_KEY = os.environ.get("RAGSTATION_ACCESS_KEY", ${pyString(key)})
+# ${moreOptionsComment(input.mode)}
+# ${commentText(API_REFERENCE_LINE)}
 
 
 def ask_collection(question):
@@ -595,8 +729,11 @@ function promptValue(value: string): string {
  * The MCP server's connection details: everything an MCP client needs to be set up by hand, and nothing about one
  * assistant. No file format, no command line, no restart rule: the client's own documentation has those.
  *
- * The Tools block names every tool of MCP_TOOL_NAMES, each with what it takes: a tool added there and not here is
- * left out of the sample a client is set up from, so a test fails when the two drift apart.
+ * The Tools block names every tool of MCP_TOOL_NAMES, each with what it takes, its arguments in backticks: a tool
+ * added there and not here is left out of the sample a client is set up from, and an argument of a tool not named
+ * here leaves an assistant set up from the sample less than the server offers. `test/snippets.test.ts` compares the
+ * two lists against the schemas the server registers (`searchToolInputSchema`, `readAroundToolInputSchema`), so a
+ * tool or an argument changed in src/mcp/server.ts and not here fails a test.
  */
 function mcpConnectionDetails(input: CollectionSnippetInput, key: string): string {
   return `MCP server of the ${promptValue(input.displayName)} collection on RAGStation. Set it up by hand in any MCP
@@ -608,8 +745,10 @@ Transport:     Streamable HTTP (one JSON-RPC message per request, no session)
 Header:        ${promptValue(`Authorization: Bearer ${key}`)}
 Tools:         ${promptValue(MCP_TOOL_NAMES.list)} (no arguments: the key's collection and whether it can be searched)
                ${promptValue(MCP_TOOL_NAMES.documents)} (no arguments: the collection's documents — file names, sizes, last-modified dates)
-               ${promptValue(MCP_TOOL_NAMES.search)} (a question and an optional number of passages: the matching ones)
-               ${promptValue(MCP_TOOL_NAMES.readAround)} (a passage's passageId from a search result and optional before/after counts: the passages around it)
+               ${promptValue(MCP_TOOL_NAMES.search)} (\`question\`, and optionally \`k\` — how many passages, \`files\` — only these documents or
+                 folders, \`metadata\` — only the passages carrying the fields it names: the matching passages)
+               ${promptValue(MCP_TOOL_NAMES.readAround)} (\`passageId\` from a search result, and optionally \`before\` and \`after\` — how many
+                 passages to read on each side: the passages around it)
 
 The tools only read: they search this one collection and list its documents, and write nothing. Use an address the
 client's computer reaches; localhost works only on the server's own computer.

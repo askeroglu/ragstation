@@ -15,10 +15,12 @@ import type { CollectionRegistry } from "../src/collections/types.js";
 import { config, type ResolvedConfig } from "../src/config.js";
 import { DEFAULT_BUILTIN_EMBEDDING_MODEL } from "../src/embeddings/models.js";
 import { createAdminAuthService } from "../src/http/adminAuth.js";
+import { queryRequestSchema, retrieveRequestSchema } from "../src/http/ragRouter.js";
 import type { RequestContext } from "../src/http/requestContext.js";
 import type { IndexJobRunner } from "../src/indexing/jobRunner.js";
+import { mcpToolInputSchemas } from "../src/mcp/server.js";
 import { MCP_TOOL_NAMES } from "../src/mcp/toolNames.js";
-import { ACCESS_KEY_PLACEHOLDER, MCP_PROMPT_BLOCK_END, MCP_PROMPT_BLOCK_START, buildCollectionSnippets, mcpServerName, psString, type CollectionSnippet } from "../src/snippets/collectionSnippets.js";
+import { ACCESS_KEY_PLACEHOLDER, MCP_PROMPT_BLOCK_END, MCP_PROMPT_BLOCK_START, WIDGET_SOURCE_LOCATION_SCRIPT, buildCollectionSnippets, mcpServerName, psString, type CollectionSnippet } from "../src/snippets/collectionSnippets.js";
 
 const HOSTILE_NAME = "Docs \"</script><img src=x onerror=alert(1)>'$(touch x) `y`\n# next\\";
 const stubJobRunner = { start: () => {}, abort: async () => {}, drain: async () => {}, shutdown: async () => {} } as unknown as IndexJobRunner;
@@ -94,6 +96,9 @@ describe("generated code samples", () => {
       assert.ok(curl.includes(`curl -sS -X POST 'https://rag.example.com/v1/rag/collections/docs-1a2b3c4d5e/${mode}'`));
       assert.ok(curl.includes(`-H 'Authorization: Bearer rsk_abc'\\''"</script>'`), "the key is one shell word");
       assert.ok(!curl.includes("\n# next"), "the name stays on its comment line");
+      // The commented second command: its address and its key are escaped like the working command's.
+      assert.equal(curl.split(`-H 'Authorization: Bearer rsk_abc'\\''"</script>'`).length, 3, "the working and the commented command");
+      assert.ok(curl.includes(`#   -d '{"question":"What is this collection about?"${mode === "retrieve" ? ',"k":5,"files":["a.md","reports/2026/"],"metadata":{"pageNumber":{"gte":30,"lte":45}}' : ',"files":["a.md","reports/2026/"],"metadata":{"pageNumber":{"gte":30,"lte":45}}'}}`), "the commented body carries every option with an example");
 
       const python = snippet(snippets, "python");
       assert.equal(python.split('"""').length, 5, "two docstrings, none broken by the name");
@@ -141,6 +146,120 @@ describe("generated code samples", () => {
       assert.match(prompt, /Do not write the key into a file that is committed or shared/);
       assert.match(prompt, /whether you had to be reloaded or restarted/, "it asks the assistant about a restart, it does not state one");
     }
+  });
+
+  it("shows a source's location beside its file name in the chat widget", () => {
+    // A file name alone is a poor citation; the panel's Try it names the place too (describeSourceLocation), and
+    // the box does the same with the fields the source carries and no others.
+    const location = new Function(`${WIDGET_SOURCE_LOCATION_SCRIPT}; return sourceLocation;`)() as (source: Record<string, unknown>) => string;
+    const cases: Array<[Record<string, unknown>, string]> = [
+      [{ pageNumber: 3 }, "page 3"],
+      [{ pageNumber: 3, pageEnd: 4 }, "pages 3-4"],
+      [{ slideNumber: 7 }, "slide 7"],
+      [{ sheet: "Offices", rowStart: 2, rowEnd: 21 }, "sheet Offices, rows 2-21"],
+      [{ sheet: "Offices", rowStart: 5, rowEnd: 5 }, "sheet Offices, row 5"],
+      [{ recordId: "KB-1" }, "record KB-1"],
+      [{ section: "Rules > Payroll" }, "section Rules > Payroll"],
+      [{ pageNumber: 3, section: "Intro", ocr: true }, "page 3, section Intro"],
+      [{ sourcePath: "a.txt", content: "text" }, ""],
+      [{}, ""],
+    ];
+    for (const [source, expected] of cases) {
+      assert.equal(location(source), expected, JSON.stringify(source));
+    }
+    // The widget puts it next to the file name, and the box is still built the safe way.
+    for (const mode of ["query", "retrieve"] as const) {
+      const widget = snippet(buildCollectionSnippets({ ...input, mode }), "chat-widget");
+      assert.ok(widget.includes(WIDGET_SOURCE_LOCATION_SCRIPT), "the box carries the helper it is tested with");
+      assert.ok(widget.includes("var location = sourceLocation(source);"), "and shows the location next to the file name");
+      assert.doesNotMatch(widget, /innerHTML|outerHTML|insertAdjacentHTML|document\.write/, "sources stay DOM nodes");
+    }
+  });
+
+  it("shows the other request options in curl as a commented command that cannot run", () => {
+    // The working command must stay the one a user pastes and runs: everything the sample adds about the other
+    // options is a comment, so pasting the sample runs exactly one request whatever the collection is called.
+    for (const mode of ["query", "retrieve"] as const) {
+      const curl = snippet(buildCollectionSnippets({ ...input, mode }), "curl");
+      const runnable = curl.split("\n").filter((line) => line.trim() !== "" && !line.trimStart().startsWith("#"));
+      assert.equal(runnable.length, 4, `${mode}: only the first command runs when the sample is pasted`);
+      assert.match(runnable[0]!, /^curl -sS -X POST 'https:\/\/rag\.example\.com/);
+      assert.ok(runnable.slice(1).every((line) => line.startsWith("  -")), "its own options are continuation lines");
+      // The options are named one per line, in their own column, and the stream header is named too.
+      for (const name of mode === "query" ? ["files", "metadata"] : ["k", "files", "metadata"]) {
+        assert.ok(curl.split("\n").some((line) => line.startsWith(`#    ${name.padEnd(10)}`) || line.startsWith(`#    ${name}     `)), `${mode}: ${name} is explained`);
+      }
+      assert.ok(!/^#\s{3}k\s/m.test(curl) || mode === "retrieve", `${mode}: no k line for /query, which takes none`);
+      assert.ok(curl.includes("-H 'Accept: text/event-stream'"), "the stage stream is named");
+      assert.ok(curl.includes("docs/user_api_endpoints.md"), "and the reference is pointed at");
+    }
+  });
+
+  it("keeps the values of the commented curl command escaped like the working one's", () => {
+    // The commented command is not run, but it is a copy of the working one, so its address and its key go through
+    // the same escapers (shellQuote, and commentText for the line): a value that breaks one breaks the other too.
+    for (const mode of ["query", "retrieve"] as const) {
+      const curl = snippet(buildCollectionSnippets({ ...input, mode }), "curl");
+      const word = `-H 'Authorization: Bearer rsk_abc'\\''"</script>'`;
+      assert.equal(curl.split(word).length, 3, `${mode}: the working and the commented command carry the same one shell word`);
+      const address = `'https://rag.example.com/v1/rag/collections/docs-1a2b3c4d5e/${mode}'`;
+      assert.equal(curl.split(address).length, 3, `${mode}: the address is one shell word in both`);
+      // No control character of any value reaches the sample, in a comment as anywhere else.
+      const raw = [...curl].filter((character) => {
+        const code = character.codePointAt(0)!;
+        return code !== 10 && (code < 32 || code === 0x2028 || code === 0x2029);
+      });
+      assert.deepEqual(raw.map((c) => `U+${c.codePointAt(0)!.toString(16).toUpperCase()}`), [], mode);
+    }
+  });
+
+  it("mentions every option /retrieve and /query take in at least one sample", () => {
+    // The samples send the question and name the rest, so an option added to a route and left out of every sample
+    // is one no user of the samples ever learns about. The lists below are read from the routes' own schemas
+    // (src/http/ragRouter.ts) and from what each sample says, not copied into the test.
+    const schemas = { retrieve: retrieveRequestSchema, query: queryRequestSchema };
+    for (const mode of ["query", "retrieve"] as const) {
+      const declared = Object.keys(schemas[mode].shape).filter((name) => name !== "question");
+      const snippets = buildCollectionSnippets({ ...input, mode });
+      // curl: the option table under the commented command, one option per line in its own column.
+      const inCurl = [...snippet(snippets, "curl").matchAll(/^#\s{3,}(\w+)\s{2,}\S/gm)].map((match) => match[1]);
+      assert.deepEqual(inCurl, declared, `${mode}: curl names every option the endpoint takes`);
+      // JavaScript and Python: the one comment that names the options they do not send.
+      for (const id of ["javascript", "python"] as const) {
+        const line = snippet(snippets, id).split("\n").find((text) => text.includes("beside the question, all optional"));
+        assert.ok(line, `${mode}: ${id} names the options it does not send`);
+        const named = /takes (.+) beside the question/.exec(line!)![1]!.split(/,| and /).map((name) => name.trim());
+        assert.deepEqual(named.sort(), [...declared].sort(), `${mode}: ${id} names the same options`);
+      }
+      // The endpoint also streams when asked: the curl sample names that header too.
+      assert.ok(snippet(snippets, "curl").includes("-H 'Accept: text/event-stream'"));
+    }
+  });
+
+  it("tells what every MCP tool takes: the connection details against the server's own schemas", () => {
+    // An assistant is set up from the connection details, so a tool argument the server takes and the sample does
+    // not name is one the assistant never sends. The list below is read from the schemas the server registers
+    // (src/mcp/server.ts), not copied: an argument added there and not written into the sample fails here.
+    const connection = snippet(buildCollectionSnippets({ ...input, mode: "retrieve" }), "mcp-connection");
+    const inputs = mcpToolInputSchemas({ maxSearchFiles: 20 });
+    const start = connection.indexOf("Tools:");
+    const end = connection.indexOf("\n\n", start);
+    assert.ok(start > 0 && end > start, "the tools are one block");
+    const block = connection.slice(start, end);
+    const positions = Object.values(MCP_TOOL_NAMES).map((name) => ({ name, at: block.indexOf(JSON.stringify(name)) }));
+    assert.ok(positions.every((position) => position.at >= 0), "every tool of the server is named in the block");
+    for (const { name } of positions) {
+      assert.equal(block.split(JSON.stringify(name)).length, 2, `${name} is named once`);
+    }
+    positions.sort((a, b) => a.at - b.at);
+    positions.forEach((position, index) => {
+      const next = positions[index + 1];
+      // The entry runs to the next tool's name: its arguments are the backticked words of the entry.
+      const text = block.slice(position.at, next ? next.at : block.length);
+      const named = [...text.matchAll(/`([A-Za-z_][A-Za-z0-9_]*)`/g)].map((match) => match[1]);
+      const declared = Object.keys(inputs[position.name as keyof typeof inputs].shape);
+      assert.deepEqual(named, declared, `${position.name}: the sample names exactly the arguments the server takes`);
+    });
   });
 
   it("keeps a collection name that is itself an instruction inside the prompt's data block", () => {
