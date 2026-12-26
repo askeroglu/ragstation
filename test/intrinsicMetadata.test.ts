@@ -75,13 +75,15 @@ describe("the intrinsic metadata fields, from real files to a filtered search", 
     const store = adapter.vectorStore(COLLECTION, dummyEmbeddings);
     // Orthogonal vectors, one per chunk: the ranking is a fixed order, so only the filter decides what comes back.
     const vectors = rows.map((_, index) => rows.map((_, other) => (other === index ? 1 : 0)));
-    await store.addVectors(vectors, rows.map((row) => row.chunk), { ids: rows.map((_, index) => `chunk-${index}`) });
+    // One id per row, and the store hands it back with every hit: the only key that tells two chunks of one
+    // document apart, a chunk carrying no `chunkIndex` of its own (the index build is what assigns that).
+    const ids = rows.map((_, index) => `chunk-${index}`);
+    await store.addVectors(vectors, rows.map((row) => row.chunk), { ids });
     const search = async (metadata: unknown) => {
       const normalized = normalizeMetadataFilter(metadata);
       const filter = await adapter.searchFilter({ collectionName: COLLECTION, ...(normalized ? { metadata: normalized } : {}) });
       const results = await store.similaritySearchVectorWithScore(rows.map(() => 0.5), rows.length, filter);
-      return results.map(([document]) => rows.findIndex((row) => row.chunk.metadata.documentId === document.metadata.documentId
-        && row.chunk.metadata.chunkIndex === document.metadata.chunkIndex));
+      return results.map(([document]) => ids.indexOf(document.id ?? ""));
     };
     return { rows, search };
   }
@@ -155,17 +157,20 @@ describe("the intrinsic metadata fields, from real files to a filtered search", 
   it("the presentation chunks carry their slideNumber, and the filter selects one slide", async () => {
     const { rows, search } = await indexedStore();
     const deck = rows.filter((row) => row.file === "sales-kickoff.pptx");
-    assert.ok(deck.length > 0, "the corpus deck is chunked");
+    assert.ok(deck.length > 1, "the corpus deck is chunked into several slides, so a range can cut it");
     for (const { chunk } of deck) assert.equal(typeof chunk.metadata.slideNumber, "number", "a number, as the validation promises");
     const slide = deck[0]!.chunk.metadata.slideNumber as number;
     const hits = await search({ slideNumber: slide });
     assert.ok(hits.length > 0);
     assert.ok(hits.every((index) => rows[index]!.file === "sales-kickoff.pptx"), "no other format has slides");
     assert.ok(hits.every((index) => rows[index]!.chunk.metadata.slideNumber === slide));
-    // A range over the deck — "the first half of the presentation" — admits only chunks of early slides.
-    const lastSlide = Math.max(...deck.map((row) => row.chunk.metadata.slideNumber as number));
-    const early = await search({ slideNumber: { lte: slide } });
-    assert.ok(early.every((index) => (rows[index]!.chunk.metadata.slideNumber ?? lastSlide) <= slide));
+    // A range over the deck — "up to the middle slide" — admits the early slides and leaves the rest out.
+    const middle = deck[Math.floor(deck.length / 2)]!.chunk.metadata.slideNumber as number;
+    const upTo = await search({ slideNumber: { lte: middle } });
+    const expected = rows.flatMap((row, index) => (row.file === "sales-kickoff.pptx" && (row.chunk.metadata.slideNumber as number) <= middle ? [index] : []));
+    assert.ok(upTo.length > 0, "the early slides are in");
+    assert.ok(upTo.length < deck.length, "the later slides are out");
+    assert.deepEqual([...upTo].sort((left, right) => left - right), expected, "and they are exactly the deck's own early chunks");
   });
 
   it("a chunk that spans pages carries pageEnd, and the range answers on it", async () => {
@@ -174,10 +179,13 @@ describe("the intrinsic metadata fields, from real files to a filtered search", 
     const spanning = handbook.filter((row) => typeof row.chunk.metadata.pageEnd === "number" && row.chunk.metadata.pageEnd !== row.chunk.metadata.pageNumber);
     assert.ok(spanning.length > 0, "the handbook has chunks spanning pages — the field the filter names");
     for (const { chunk } of spanning) assert.equal(typeof chunk.metadata.pageEnd, "number");
-    const widest = spanning[0]!.chunk.metadata;
-    const hits = await search({ pageNumber: widest.pageNumber, pageEnd: widest.pageEnd });
-    assert.ok(hits.length > 0, "the exact span selects its chunk");
-    assert.ok(hits.every((index) => rows[index]!.chunk.metadata.pageNumber === widest.pageNumber && rows[index]!.chunk.metadata.pageEnd === widest.pageEnd));
+    // The last spanning chunk, not the first: a document's chunks share one `documentId`, so the span asked for has
+    // to name a chunk the store can point at on its own.
+    const span = spanning[spanning.length - 1]!.chunk.metadata;
+    const hits = await search({ pageNumber: span.pageNumber, pageEnd: span.pageEnd });
+    const carrying = rows.flatMap((row, index) => (row.chunk.metadata.pageNumber === span.pageNumber && row.chunk.metadata.pageEnd === span.pageEnd ? [index] : []));
+    assert.ok(carrying.length > 0, "the corpus has a chunk with this span");
+    assert.deepEqual([...hits].sort((left, right) => left - right), carrying, "the exact span selects exactly the chunks that carry it");
   });
 
   it("the files OCR would read carry no ocr fields with OCR off, so the provenance filter behaves honestly", async () => {
