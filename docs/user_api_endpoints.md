@@ -850,8 +850,10 @@ records if it should be filterable.
   for tidiness: each one is a value the supported databases do not all answer the same way for — one of them fails
   the search on PostgreSQL, another on Weaviate, and a third is answered by Weaviate with *other* chunks — so the
   API refuses them. Everything the bounds leave is asked of live Chroma, pgvector, Qdrant, Weaviate and OpenSearch
-  and compared with the reference matcher, and only the two cases above are still answered differently: a numeric
-  range over a text field, and a missing key on Weaviate. A refused value is refused wherever it can sit: as the
+  and compared with the reference matcher, and what is still answered differently is what the bullets above name —
+  a numeric range over a text field, a multi-word text value on Weaviate, and one key held as numbers in some
+  records and text in others — together with one the bounds themselves found: a key no chunk carries, where
+  Weaviate refuses the query. A refused value is refused wherever it can sit: as the
   shorthand, in an `in` or `nin` list and as a range bound alike.
 - **`k`, the distance threshold, the reranker and hybrid search behave as they do over the whole collection.** The
   conditions narrow the candidates inside the vector database before the closest passages are taken — exactly like
