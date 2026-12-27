@@ -851,6 +851,18 @@ records if it should be filterable.
   what they already hold) answers `409 METADATA_FILTER_NEEDS_REINDEX` — re-index it and the filter works. The audit
   log's row of the request records the filter (`details.metadataFilter`), as it does `files`.
 
+### MMR diversity
+
+An admin can turn on MMR diversity per collection ([MMR diversity](./admin_api_endpoints.md#mmr-diversity)). The vector search often finds the best passage several times in near-identical chunks (overlapping neighbours, repeated paragraphs), and then the first `k` passages say little more than the first one. Maximal Marginal Relevance re-picks the candidates the search already fetched, so the first `k` are not near-copies of one passage. Both `retrieve` and `query` do it. It applies at once, with no re-index; a collection without it is unchanged and has none of these fields. A client that reads the response strictly should accept `mmr`.
+
+- How a search runs, for example with `k` 5:
+  1. The search fetches the 15 closest chunks (three times `k`, or three times `rerankCandidates` with a reranker, at most 150) and leaves out repeated texts and chunks beyond the distance threshold, as it always did.
+  2. The candidates' own vectors are read back from the vector store (one read; nothing is embedded again) and the passages are re-picked by Maximal Marginal Relevance: the first pick is the question's closest passage, and every next pick is the best trade-off of closeness to the question against resemblance to the passages already picked. `mmrLambda` is that trade-off: 1 keeps the vector order (only relevance counts), 0 only counts diversity, and null is the default 0.5.
+  3. Without a reranker the picks are the `k` passages, in pick order. With a reranker the picks are the `rerankCandidates` passages it scores — so it orders a varied pool instead of variations of one passage, and its best-first order decides the result as before.
+- The response carries `mmr`: `{ "applied": true, "lambda": 0.5, "candidates": 15, "selected": 5 }` — how many passages the pool held and how many of them were picked. When the re-picking could not run (the candidates' vectors could not be read), the search does **not** fail: the passages keep the over-fetched order and `applied` is `false` with the reason `failed` (the error is logged). A client can show or ignore this.
+- What it costs: one extra read of the kept candidates' vectors per search — at most 150, or up to twice that when a hybrid search's fusion left more (`timings.mmrMs`) — no extra embedding. What it can cost in relevance: a near-copy that is skipped can be the chunk that holds the answer words best, so a marginal hit can move to a lower rank — that is the trade-off `mmrLambda` controls. Measure it on your own documents (`npm run eval -- --mmr` on the server's evaluation corpus shows the trade on ours).
+- `mmrLambda` below 0 or above 1 is 400 INVALID_REQUEST_BODY. A hybrid search fuses first; MMR re-picks what the fusion and the threshold left.
+
 ### Reranking
 
 An admin can turn on a built-in reranker per collection ([Reranking](./admin_api_endpoints.md#reranking)). Then `retrieve` and `query` (JSON and `text/event-stream`) behave as follows; a collection without a reranker is unchanged and has none of these fields.
@@ -929,6 +941,7 @@ Every `retrieve` and `query` response has `timings` (milliseconds), so a client 
 | `embeddingMs` | Embedding the question. Close to 0 when the same question was asked before and the answer came from the server's query-embedding cache: then nothing waited and nothing was embedded, so there is no `queued` and no `embedding` stage either ([concurrency.md](./concurrency.md#what-you-can-rely-on)) |
 | `searchMs` | The vector search in the vector store |
 | `keywordSearchMs` | The keyword search, loading the passages only it found and merging the two rankings; only when the collection has hybrid search ([Hybrid search](#hybrid-search)) |
+| `mmrMs` | Reading the candidates' stored vectors back and re-picking them; only when the collection has MMR diversity on ([MMR diversity](#mmr-diversity)) |
 | `rerankMs` | Scoring the passages with the reranker; only when the collection has one |
 | `neighboursMs` | Loading the neighbouring passages; only when the collection has them on ([Neighbouring passages](#neighbouring-passages)) |
 | `generationQueueMs` | `query` only: waiting in RAGStation's queue for the chat service (more requests than its `maxParallelRequests`) |
