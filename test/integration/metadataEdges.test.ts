@@ -335,9 +335,9 @@ describe("metadata filter at the edges its validation allows", () => {
 
 /**
  * One metadata key carrying **different types in different chunks** — the mixed-type row the conformance suite
- * does not have. What a database does with it is not a filter-syntax question but a storage-model one, and the
- * probe of `probe-mixedtype-arrays.mts` (run against all five databases, `probe-out-<store>.json`) shows three
- * different answers:
+ * does not have. What a database does with it is not a filter-syntax question but a storage-model one, and it was
+ * probed against all five live databases before the tables below were written; the probe itself was a scratch
+ * script and is not kept, so the three answers it found are recorded here instead:
  *
  * - **memory, Chroma, Qdrant, pgvector keep every value as written** and compare type-exactly: `{"m": 5}` admits
  *   only the chunk whose `m` is the number 5, `{"m": "5"}` only the one whose `m` is the text. They are the
