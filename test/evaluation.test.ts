@@ -12,7 +12,7 @@ import { createAdminAuthService } from "../src/http/adminAuth.js";
 import type { RequestContext } from "../src/http/requestContext.js";
 import type { IndexJobRunner } from "../src/indexing/jobRunner.js";
 import { openTestAdminAuth } from "./helpers/testAdminAuth.js";
-import { seedAdminUsers, TEST_PASSWORD } from "./helpers/authSession.js";
+import { loginAs, mutate, seedAdminUsers } from "./helpers/authSession.js";
 import { waitFor } from "./helpers/waitFor.js";
 
 const stubJobRunner = { start: () => {}, abort: async () => {}, drain: async () => {}, shutdown: async () => {} } as unknown as IndexJobRunner;
@@ -503,28 +503,25 @@ describe("the evaluation API", () => {
     assert.equal(bad.status, 400);
   });
 
-  it("roles: a viewer may read the evaluation but never write it", async () => {
+  it("roles and action tokens: a viewer reads but never writes; an operator writes with a token", async () => {
     const { registry: reg } = await start({ adminAuth: true });
     const collection = await seedReadyCollection(reg);
+    const questions = `/v1/admin/collections/${collection.id}/evaluation/questions`;
+    const runs = `/v1/admin/collections/${collection.id}/evaluation/runs`;
+    retrieveAnswer = () => ({ sources: [] });
 
-    const login = async (username: string) => {
-      const response = await call("POST", "/v1/admin/auth/login", { body: { username, password: TEST_PASSWORD } });
-      assert.equal(response.status, 200, `login ${username}`);
-      return response;
-    };
-    void login;
-    // The real-auth harness needs cookie handling; assert the capability mapping directly instead:
-    // matchAdminRoute is the guard's table, and it must name evaluateCollection for the write routes.
-    const { matchAdminRoute } = await import("../src/http/adminAuth.js");
-    assert.equal(matchAdminRoute("PUT", `/v1/admin/collections/${collection.id}/evaluation/questions`)?.capability, "evaluateCollection");
-    assert.equal(matchAdminRoute("POST", `/v1/admin/collections/${collection.id}/evaluation/runs`)?.capability, "evaluateCollection");
-    assert.equal(matchAdminRoute("DELETE", `/v1/admin/collections/${collection.id}/evaluation/runs/r1`)?.capability, "evaluateCollection");
-    assert.equal(matchAdminRoute("GET", `/v1/admin/collections/${collection.id}/evaluation/questions`)?.capability, "read");
-    assert.equal(matchAdminRoute("GET", `/v1/admin/collections/${collection.id}/evaluation/runs`)?.capability, "read");
-    assert.equal(matchAdminRoute("GET", `/v1/admin/collections/${collection.id}/evaluation/runs/r1`)?.capability, "read");
-    // evaluateCollection is an operator capability, so a viewer lacks it.
-    const { capabilitiesForRole } = await import("../src/http/adminAuth.js");
-    assert.ok(capabilitiesForRole("operator").includes("evaluateCollection"));
-    assert.ok(!capabilitiesForRole("viewer").includes("evaluateCollection"));
+    const viewer = await loginAs(baseUrl, "viewer");
+    assert.equal((await call("GET", questions, { headers: { cookie: viewer } })).status, 200);
+    assert.equal((await call("GET", runs, { headers: { cookie: viewer } })).status, 200);
+    for (const [method, path] of [["PUT", questions], ["POST", runs], ["DELETE", `${runs}/r1`]]) {
+      const refused = await call(method, path, { headers: { cookie: viewer }, ...(method === "DELETE" ? {} : { body: {} }) });
+      assert.equal(refused.status, 403, `viewer ${method}`);
+    }
+
+    const operator = await loginAs(baseUrl, "operator");
+    assert.equal((await call("PUT", questions, { headers: { cookie: operator }, body: { questions: QUESTIONS } })).status, 403, "no action token");
+    assert.equal((await mutate(baseUrl, operator, "PUT", questions, { questions: QUESTIONS })).status, 200);
+    assert.equal((await mutate(baseUrl, operator, "POST", runs, {})).status, 201);
+    await Promise.all(runsEnded);
   });
 });
