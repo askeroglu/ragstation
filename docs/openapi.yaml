@@ -638,8 +638,10 @@ paths:
               properties:
                 method:
                   type: string
+                  minLength: 1
                 path:
                   type: string
+                  minLength: 1
       responses:
         "200":
           description: Signed action token and expiry timestamp
@@ -1515,6 +1517,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/CollectionSnippetsResponse"
+        "400":
+          description: INVALID_REQUEST_BODY (the mode parameter is neither query nor retrieve; details.mode names the mode sent)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiErrorResponse"
         "401":
           $ref: "#/components/responses/ApiError"
         "403":
@@ -2368,7 +2376,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ApiErrorResponse"
         "409":
-          description: RETRIEVAL_MODEL_EXISTS (the model is not failed)
+          description: RETRIEVAL_MODEL_STATE_CONFLICT (the model is not failed)
           content:
             application/json:
               schema:
@@ -2770,6 +2778,8 @@ paths:
                       type: string
         "401":
           $ref: "#/components/responses/ApiError"
+        "500":
+          $ref: "#/components/responses/ApiError"
   /v1/admin/audit-log/access-keys:
     get:
       tags: [Admin Audit]
@@ -2808,6 +2818,8 @@ paths:
                         deleted:
                           type: boolean
         "401":
+          $ref: "#/components/responses/ApiError"
+        "500":
           $ref: "#/components/responses/ApiError"
   /v1/admin/audit-log:
     get:
@@ -4605,7 +4617,7 @@ components:
         and only when the index holds no chunk of them under any path is the request 409 SEARCH_FILES_ROOT_MISMATCH,
         whose message says a re-index writes those paths again. The
         limit is applied inside the vector database before the top-k (and in the keyword index of hybrid search),
-        so `k`, the distance threshold, the neighbouring passages, the reranker and hybrid search behave as they do
+        so `k`, the distance threshold, the neighbouring passages, MMR diversity, the reranker and hybrid search behave as they do
         over the whole collection.
       items:
         type: string
@@ -4646,7 +4658,7 @@ components:
         text (Weaviate fails the query; OpenSearch compares the values as text and can admit chunks it should not),
         and the missing field above on Weaviate. The conditions narrow the candidates inside the vector database
         before the top-k — exactly like `files` — so `k`, the distance
-        threshold, the reranker and hybrid search behave as they do over the whole collection; the keyword half of
+        threshold, MMR diversity, the reranker and hybrid search behave as they do over the whole collection; the keyword half of
         a hybrid search checks them when its hits are loaded (the keyword index stores no metadata), so a narrow
         filter can fuse fewer keyword hits than the limit, never wrong ones. A collection indexed before this
         feature existed holds nothing the database could match, so a filtered search of one is 409
@@ -5414,8 +5426,9 @@ components:
             server. null or omitted = the default list (server-info ocr.defaultLanguages). It only affects the index
             while ocr is true; changing it then is reindex-bound. Unknown codes are 400 INVALID_REQUEST_BODY.
         jsonMapping:
-          allOf:
+          oneOf:
             - $ref: "#/components/schemas/JsonMappingInput"
+            - type: "null"
           description: >-
             How records of .json and .jsonl files become documents. Omitted = the default in server-info
             jsonMapping.defaultMapping. Reindex-bound; changing it re-reads only JSON/JSON Lines files at the next
@@ -5560,8 +5573,9 @@ components:
             (server-info ocr.defaultLanguages). They only affect the index while ocr is true; changing them then is
             reindex-bound. Unknown codes are 400 INVALID_REQUEST_BODY.
         jsonMapping:
-          allOf:
+          oneOf:
             - $ref: "#/components/schemas/JsonMappingInput"
+            - type: "null"
           description: >-
             How records of .json and .jsonl files become documents. Omitted leaves it unchanged; null resets it to
             the default. The object is replaced as a whole, not merged. Reindex-bound; changing it re-reads only
@@ -5732,6 +5746,18 @@ components:
           minimum: 1
           maximum: 3
           description: Chunks on each side of a passage found; null = 1 (the default). Applies at once.
+        mmr:
+          type: boolean
+          description: >-
+            Maximal Marginal Relevance diversity of the passages: the over-fetched candidates are re-picked so the
+            first retrievalK passages are not near-copies of one passage. Applies at once, never needs a re-index.
+        mmrLambda:
+          type: [number, "null"]
+          minimum: 0
+          maximum: 1
+          description: >-
+            Relevance against diversity in the re-picking: 1 = the vector order unchanged, 0 = only diversity counts;
+            null = the server default (mmr.defaultLambda). Applies at once.
         ocr:
           type: boolean
           description: Whether scanned PDF pages and image files are OCR'd at indexing time. Reindex-bound.
@@ -6646,6 +6672,8 @@ components:
           description: The one-time code the server prints while it has no user.
         username:
           type: string
+          minLength: 1
+          maxLength: 64
           description: 1-64 characters, letters, digits, dot, dash or underscore (stored in lower case).
         password:
           type: string
@@ -6714,6 +6742,8 @@ components:
       properties:
         username:
           type: string
+          minLength: 1
+          maxLength: 64
         password:
           type: string
           minLength: 12
@@ -6860,6 +6890,7 @@ components:
           properties:
             serviceId:
               type: string
+              minLength: 1
         - type: object
           additionalProperties: false
           required: [baseUrl]
@@ -6942,6 +6973,7 @@ components:
       properties:
         serviceId:
           type: string
+          minLength: 1
           description: The id of one of the tenant's chat services.
         model:
           type: string

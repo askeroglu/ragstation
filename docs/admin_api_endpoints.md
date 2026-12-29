@@ -16,7 +16,7 @@ Session flow:
 4. Mutating admin requests fetch a short-lived token from `POST /v1/admin/auth/action-token` and send it as `x-admin-action-token`.
 5. `POST /v1/admin/auth/logout` clears the cookie and invalidates the session.
 
-Roles are `viewer`, `operator` and `admin`; their capabilities are in [admin_auth.md](./admin_auth.md#roles-and-capabilities). A viewer reads every `GET /v1/admin/**` (settings included) except users and access keys (admins only; code samples with a key need an admin too), plus the auth session endpoints and the own password. A request without the needed capability gets `403 FORBIDDEN`; a mutating route with a missing, expired, replayed or mismatched action token is rejected the same way.
+Roles are `viewer`, `operator` and `admin`; their capabilities are in [admin_auth.md](./admin_auth.md#roles-and-capabilities). A viewer reads every `GET /v1/admin/**` (settings included) except users, access keys, retrieval models and server folders (admins only; code samples with a key need an admin too), plus the auth session endpoints and the own password. A request without the needed capability gets `403 FORBIDDEN`; a mutating route with a missing, expired, replayed or mismatched action token is rejected the same way.
 
 ## Request Headers
 
@@ -226,6 +226,7 @@ Example response:
   "providers": {
     "builtin": {
       "models": ["onnx-community/embeddinggemma-2-ONNX"],
+      "addedModels": [],
       "cacheDir": "models"
     }
   },
@@ -399,7 +400,7 @@ Capability: `read` (everyone signed in).
 }
 ```
 
-Groups (`id`): `apps` (Apps & websites), `load`, `uploads`, `collections` (New collections), `answers`, `housekeeping`. A setting has `type` (`integer`, `number`, `boolean`, `string` or `choice`), optional `unit`, `min`, `max` and `options`, `optional` (may be `null`: empty means the provider's default or no limit), the effective `value`, its `default`, `isDefault`, and when and by whom it was last saved (`null` when never).
+Groups (`id`): `apps` (Apps & websites), `load`, `uploads`, `collections` (New collections), `answers`, `housekeeping`, `audit` (Audit log). A setting has `type` (`integer`, `number`, `boolean`, `string` or `choice`), optional `unit`, `min`, `max` and `options`, `optional` (may be `null`: empty means the provider's default or no limit), the effective `value`, its `default`, `isDefault`, and when and by whom it was last saved (`null` when never).
 
 ### `PUT /v1/admin/settings`
 
@@ -476,7 +477,6 @@ Immediate fields:
 - `hybridSearch`, `keywordWeight` (see [Hybrid search](#hybrid-search); never touch the index)
 - `neighbourPassages`, `neighbourWindow` (see [Neighbouring passages](#neighbouring-passages); never touch the index)
 - `mmr`, `mmrLambda` (see [MMR diversity](#mmr-diversity); never touch the index)
-- `systemPrompt` (see [The system prompt of answers](#the-system-prompt-of-answers); it never touches the index)
 
 Reindex-bound fields:
 
@@ -493,6 +493,8 @@ Reindex-bound fields:
 If any reindex-bound field changes, the backend persists the configuration but expects a reindex before the indexed snapshot fully matches the desired settings.
 
 This classification applies to `PATCH` (update). On **create**, only `displayName`, `description`, the rerank fields (`rerankModel`, `rerankCandidates`, `rerankMinScore`), the hybrid search fields (`hybridSearch`, `keywordWeight`), the neighbouring passages fields (`neighbourPassages`, `neighbourWindow`) and the MMR fields (`mmr`, `mmrLambda`) are treated as immediate; every other field (including `retrievalK`, `retrievalDistanceThreshold`, and `distanceMetric`) is reported under `impact.reindexFields`, because a new collection must be indexed before any indexed setting takes effect.
+
+`systemPrompt` belongs to neither group: validation does not classify it. On create and on update it never appears in `impact.immediateFields` or `impact.reindexFields`, and changing it never asks for a re-index — answers read the stored prompt on the next `/query` (see [The system prompt of answers](#the-system-prompt-of-answers)).
 
 ## MMR diversity
 
@@ -662,6 +664,7 @@ Example response:
     "activeVersion": "v-active-1",
     "embeddingProvider": "openai-compatible",
     "embeddingModel": "embed-patched-http",
+    "embeddingServiceId": "openai-4f2a9c1b7e",
     "activeEmbeddingProvider": "builtin",
     "activeEmbeddingModel": "onnx-community/embeddinggemma-2-ONNX",
     "distanceMetric": "ip",
@@ -674,6 +677,10 @@ Example response:
     "chunkOverlap": 12,
     "retrievalK": 11,
     "retrievalDistanceThreshold": 0.33,
+    "hybridSearch": true,
+    "neighbourPassages": true,
+    "ocr": false,
+    "ocrLanguages": ["eng", "tur"],
     "jsonMapping": { "textField": "text", "idField": "id", "metadataFields": null },
     "createdBy": "local-dev",
     "createdAt": "2026-06-27T20:00:00.000Z",
@@ -688,7 +695,12 @@ Example response:
         "chunkOverlap": 200,
         "embeddingProvider": "builtin",
         "embeddingModel": "onnx-community/embeddinggemma-2-ONNX",
-        "jsonMapping": { "textField": "text", "idField": "id", "metadataFields": null }
+        "embeddingServiceId": null,
+        "ocr": false,
+        "ocrLanguages": null,
+        "jsonMapping": { "textField": "text", "idField": "id", "metadataFields": null },
+        "sourceFolder": null,
+        "vectorStore": "chroma"
       },
       "desiredSnapshot": {
         "distanceMetric": "ip",
@@ -696,16 +708,23 @@ Example response:
         "chunkOverlap": 12,
         "embeddingProvider": "openai-compatible",
         "embeddingModel": "embed-patched-http",
-        "jsonMapping": { "textField": "text", "idField": "id", "metadataFields": null }
+        "embeddingServiceId": "openai-4f2a9c1b7e",
+        "ocr": false,
+        "ocrLanguages": null,
+        "jsonMapping": { "textField": "text", "idField": "id", "metadataFields": null },
+        "sourceFolder": null,
+        "vectorStore": "chroma"
       },
       "changedFields": [
         "distanceMetric",
         "chunkSize",
         "chunkOverlap",
         "embeddingProvider",
-        "embeddingModel"
+        "embeddingModel",
+        "embeddingServiceId"
       ],
       "documentsChanged": false,
+      "reasons": ["settings_changed"],
       "note": "Some saved settings differ from the ones the current index was built with. Re-index to apply them; until then searches use the current index."
     }
   }
@@ -803,6 +822,7 @@ Supported query params:
 - `accessKeyId`
 - `status` (`started`, `succeeded`, `failed`, `rejected`, `skipped` or `cancelled`; anything else is `400 INVALID_REQUEST_BODY`)
 - `channel` (`mcp`, `website` or `app`; anything else is `400 INVALID_REQUEST_BODY`)
+- `answered` (`true` or `false`; anything else is `400 INVALID_REQUEST_BODY`)
 - `limit`
 - `cursor`
 
@@ -868,6 +888,7 @@ Notes:
 - `timings`, `k`, `retrievedCount`, `sourceCount`, `topDistance`, `topRerankScore`, `stream`.
 - `rerank`: `{ model, applied, reason, candidates, error? }`.
 - `keyword`: `{ applied, reason?, matches, error? }`, only for a collection with hybrid search (`error` with `reason: "failed"`).
+- `mmr`: `{ applied, lambda, candidates, selected, reason? }`, only for a retrieve or query of a collection with MMR diversity on (`applied: false` when the candidates' vectors could not be read; then the passages keep the over-fetched order).
 - `neighbours`: `{ applied, window, added }`, only for a retrieve or query of a collection with neighbouring passages on (`applied: false` when loading them failed).
 - `answered`: `true`, or `false` when the documents did not hold the answer. Such a row is `succeeded` with no `errorCode`: the request worked and nothing was made up. The client still got `422`; the code is in `noAnswerReason` (`NO_RELEVANT_CONTEXT` or `ANSWER_NOT_IN_RETRIEVED_CONTEXT`).
 - `chatServiceId`, `chatModel`, and `tokens` (`{ input, output, total }`) when the model's usage report gives them.
@@ -891,7 +912,7 @@ Notes:
 **Changes record values, never secrets.** Update rows say what changed and from what to what; lists, objects and secrets are never written as values:
 
 - `settings_update`: `details.changedSettings` (the keys) and `details.changes` (`{ key: { from, to } }`, effective values; a reset records the default; a value saved unchanged is not listed).
-- `collection_update`: `details.changedFields` and `details.changes` with from/to for the short fields (`displayName`, embedding provider, model and service, `distanceMetric`, `chunkSize`, `chunkOverlap`, `retrievalK`, `retrievalDistanceThreshold`, the rerank fields, `hybridSearch`, `keywordWeight`, `neighbourPassages`, `neighbourWindow`, `ocr`, `ocrLanguages`). `ocrLanguages` is written as one bounded comma-separated value, not as a list. `description`, `systemPrompt` and `jsonMapping` are only listed as changed; no `sourceFolder` values.
+- `collection_update`: `details.changedFields` and `details.changes` with from/to for the short fields (`displayName`, embedding provider, model and service, `distanceMetric`, `chunkSize`, `chunkOverlap`, `retrievalK`, `retrievalDistanceThreshold`, the rerank fields, `hybridSearch`, `keywordWeight`, `neighbourPassages`, `neighbourWindow`, the MMR fields (`mmr`, `mmrLambda`), `ocr`, `ocrLanguages`). `ocrLanguages` is written as one bounded comma-separated value, not as a list. `description`, `systemPrompt` and `jsonMapping` are only listed as changed; no `sourceFolder` values.
 - `embedding_service_update` and `chat_service_update`: `changedFields` and `changes` for `displayName`, `baseUrl` (without user, password, query or fragment) and `maxParallelRequests`. The API key is only listed as `changed` or `removed`.
 - `chat_settings_update`: `changedFields` and from/to of `{ serviceId, model }`. `chat_system_prompt_update`: only that it changed.
 
@@ -1335,7 +1356,40 @@ Example response (`201 Created`):
   "rejected": [
     { "name": "photo.gif", "code": "UNSUPPORTED_FILE", "reason": "Unsupported file type. Supported: .txt, .md, .pdf, .png, .jpg, .jpeg, .doc, .docx, .pptx, .html, .htm, .epub, .csv, .xlsx, .json, .jsonl." }
   ],
-  "indexState": { "status": "reindex_required", "reindexRequired": true, "documentsChanged": true, "reasons": ["documents_changed"] }
+  "indexState": {
+    "status": "reindex_required",
+    "reindexRequired": true,
+    "activeSnapshot": {
+      "distanceMetric": "l2",
+      "chunkSize": 500,
+      "chunkOverlap": 200,
+      "embeddingProvider": "builtin",
+      "embeddingModel": "onnx-community/embeddinggemma-2-ONNX",
+      "embeddingServiceId": null,
+      "ocr": false,
+      "ocrLanguages": null,
+      "jsonMapping": { "textField": "text", "idField": "id", "metadataFields": null },
+      "sourceFolder": null,
+      "vectorStore": "chroma"
+    },
+    "desiredSnapshot": {
+      "distanceMetric": "l2",
+      "chunkSize": 500,
+      "chunkOverlap": 200,
+      "embeddingProvider": "builtin",
+      "embeddingModel": "onnx-community/embeddinggemma-2-ONNX",
+      "embeddingServiceId": null,
+      "ocr": false,
+      "ocrLanguages": null,
+      "jsonMapping": { "textField": "text", "idField": "id", "metadataFields": null },
+      "sourceFolder": null,
+      "vectorStore": "chroma"
+    },
+    "changedFields": [],
+    "documentsChanged": true,
+    "reasons": ["documents_changed"],
+    "note": "Documents changed since the last index. Re-index to search the current documents."
+  }
 }
 ```
 
@@ -1494,13 +1548,13 @@ Ready-to-use code that asks the collection through `/v1/rag`, generated by the s
   "requireAccessKey": true,
   "warnings": [{ "code": "COLLECTION_NOT_INDEXED", "message": "..." }],
   "snippets": [
-    { "id": "chat-widget", "title": "Chat widget", "language": "html", "fileName": "chat-widget.html", "description": "A chat box for your website: ... It works on https://www.example.com.", "warnings": [], "code": "<!-- RAGStation chat box ..." },
-    { "id": "javascript", "title": "JavaScript", "language": "javascript", "description": "...", "warnings": [], "code": "..." },
-    { "id": "curl", "title": "curl", "language": "bash", "description": "...", "warnings": [], "code": "..." },
-    { "id": "powershell", "title": "PowerShell (Windows)", "language": "powershell", "description": "...", "warnings": [], "code": "..." },
-    { "id": "python", "title": "Python", "language": "python", "fileName": "ask_collection.py", "description": "...", "warnings": [], "code": "..." },
-    { "id": "mcp-connection", "title": "MCP connection details", "language": "text", "description": "...", "warnings": [], "code": "Server name: docs\nAddress: https://rag.example.com/v1/rag/mcp\n..." },
-    { "id": "mcp-setup-prompt", "title": "MCP setup prompt", "language": "text", "description": "...", "warnings": [], "code": "Add an MCP server to your own settings ...\n----- RAGStation MCP server -----\n...\n----- end of the values -----\n..." }
+    { "id": "chat-widget", "audience": "app", "title": "Chat widget", "language": "html", "fileName": "chat-widget.html", "description": "A chat box for your website: ... It works on https://www.example.com.", "warnings": [], "code": "<!-- RAGStation chat box ..." },
+    { "id": "javascript", "audience": "app", "title": "JavaScript", "language": "javascript", "description": "...", "warnings": [], "code": "..." },
+    { "id": "curl", "audience": "app", "title": "curl", "language": "bash", "description": "...", "warnings": [], "code": "..." },
+    { "id": "powershell", "audience": "app", "title": "PowerShell (Windows)", "language": "powershell", "description": "...", "warnings": [], "code": "..." },
+    { "id": "python", "audience": "app", "title": "Python", "language": "python", "fileName": "ask_collection.py", "description": "...", "warnings": [], "code": "..." },
+    { "id": "mcp-connection", "audience": "mcp", "title": "MCP connection details", "language": "text", "description": "...", "warnings": [], "code": "Server name: docs\nAddress: https://rag.example.com/v1/rag/mcp\n..." },
+    { "id": "mcp-setup-prompt", "audience": "mcp", "title": "MCP setup prompt", "language": "text", "description": "...", "warnings": [], "code": "Add an MCP server to your own settings ...\n----- RAGStation MCP server -----\n...\n----- end of the values -----\n..." }
   ]
 }
 ```
@@ -1567,6 +1621,11 @@ Example response:
             "space": "cosine"
           }
         },
+        "requestedMode": "auto",
+        "mode": "full",
+        "fullReason": "embedding_changed",
+        "reusedFileCount": 0,
+        "reusedChunkCount": 0,
         "collectionExists": true,
         "isLatestForCollection": true,
         "queuePosition": null,
@@ -1761,6 +1820,7 @@ Rules:
 | `ACCESS_KEY_NOT_FOUND` | `404` | The access key does not exist for this tenant (or, for snippets, not for this collection) |
 | `COLLECTION_STORAGE_INCONSISTENT` | `503` | Document delete: the document's chunks could not be removed from the search index (the vector store unreachable); nothing was deleted, retry later |
 | `INVALID_JOB_STATUS` | `400` | Job action was attempted in the wrong job state |
+| `UNAVAILABLE_MODEL` | `503` | Any retrieval models route, when the server runs without retrieval model support |
 | `UNAVAILABLE_MODEL` | `422` | Create or reindex preflight: no embedding model for `openai-compatible`, a built-in model outside the catalog, or a model the embedding service does not offer; see `details.availableModels` and `details.recommendedActions` |
 | `EMBEDDING_PROVIDER_NOT_CONFIGURED` | `422` | Create: `openai-compatible` was chosen without a service and the tenant has no embedding service yet; create or reindex: the collection's embedding service was removed |
 | `EMBEDDING_PROVIDER_UNREACHABLE` | `503` | Create or reindex preflight could not reach the embedding service or the API key was rejected; see `details.embeddingBaseUrl` |
