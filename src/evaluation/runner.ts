@@ -1,0 +1,152 @@
+import { randomUUID } from "node:crypto";
+import type { ResolvedConfig } from "../config.js";
+import type { CollectionRegistry, RagCollection } from "../collections/types.js";
+import { activeEmbeddingTarget } from "../embeddings/index.js";
+import { resolveEmbeddingTarget } from "../embeddings/services.js";
+import type { RequestContext } from "../http/requestContext.js";
+import type { KeywordIndex } from "../keywordIndex/store.js";
+import { retrieveSources } from "../rag.js";
+import type { VectorStoreAdapter } from "../vectorStores/types.js";
+import { measureQuestion, summarizeResults } from "./measure.js";
+import { effectiveSearchSettings } from "./overrides.js";
+import type { EvalOverrides, EvalQuestionResult, EvalRun } from "./types.js";
+
+/**
+ * The evaluation runner: executes one run at a time in the background (the questions' searches share the
+ * embedding scheduler with live traffic, and a run of many questions takes minutes), like the retrieval-model
+ * tests. A run is a row in the registry from the moment it is created, so a client polls it; the process dying
+ * mid-run leaves the row running, which the startup sweep (interruptRunningEvalRuns) marks interrupted — a run
+ * is never half-finished silently.
+ *
+ * Every question searches through the real retrieval path (retrieveSources, the same function `/retrieve`
+ * uses) against the collection's active index, with the run's settings laid over the collection's own — so what
+ * is measured is what users of the collection would get, not a reimplementation.
+ */
+
+export type EvalRunnerDeps = {
+  registry: CollectionRegistry;
+  runtimeConfig: ResolvedConfig;
+  keywordIndex?: KeywordIndex;
+  vectorStoreAdapter?: VectorStoreAdapter;
+  /** The search itself (tests inject a fake — it may leave out timings); defaults to retrieveSources. */
+  retrieve?: (question: string, options: Parameters<typeof retrieveSources>[1]) => Promise<import("../rag.js").RetrievalResult>;
+  /** Serializes runs: tests inject direct execution. */
+  enqueue?: (work: () => Promise<void>) => void;
+};
+
+/**
+ * One in-process queue for the whole server: evaluation searches share the embedding scheduler with live traffic
+ * anyway, so runs search one after another, never concurrently. Module-level — a fresh chain per run would not
+ * serialize anything.
+ */
+let evalRunTail: Promise<void> = Promise.resolve();
+function defaultEnqueue(work: () => Promise<void>): void {
+  evalRunTail = evalRunTail.then(work).catch((error) => {
+    console.error("[evaluation] a run failed outside its own error handling:", error);
+  });
+}
+
+/**
+ * Creates the run row with a snapshot of the collection's current evaluation questions and starts the search
+ * in the background. Returns the run as created; the caller answers it and the client polls for progress.
+ * Throws when the collection has no questions or no active index.
+ */
+export async function startEvalRun(
+  deps: EvalRunnerDeps,
+  input: {
+    collection: RagCollection;
+    context: RequestContext;
+    overrides: EvalOverrides | null;
+  },
+): Promise<EvalRun> {
+  const { collection, context } = input;
+  const questions = await deps.registry.listEvalQuestions(context, collection.id);
+  if (questions.length === 0) {
+    throw new EvalRunRefusedError("no_questions", "The collection has no evaluation questions. Write them first (PUT .../evaluation/questions).");
+  }
+  if (!collection.activePhysicalCollection) {
+    throw new EvalRunRefusedError("never_indexed", "The collection was never indexed. Index it first.");
+  }
+  const run: EvalRun = {
+    id: randomUUID(),
+    collectionId: collection.id,
+    status: "running",
+    overrides: input.overrides,
+    questions,
+    progressDone: 0,
+    progressTotal: questions.length,
+    summary: null,
+    results: null,
+    error: null,
+    startedAt: new Date().toISOString(),
+    finishedAt: null,
+  };
+  await deps.registry.createEvalRun({ ...run, tenantId: context.tenantId });
+  (deps.enqueue ?? defaultEnqueue)(() => executeEvalRun(deps, input, run));
+  return run;
+}
+
+/** The run could not start, with the reason a client can act on (mapped to a 409 by the route). */
+export class EvalRunRefusedError extends Error {
+  constructor(
+    public readonly code: "no_questions" | "never_indexed",
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+async function executeEvalRun(
+  deps: EvalRunnerDeps,
+  input: { collection: RagCollection; context: RequestContext; overrides: EvalOverrides | null },
+  run: EvalRun,
+): Promise<void> {
+  const { collection, context } = input;
+  try {
+    const embedding = await resolveEmbeddingTarget({
+      registry: deps.registry,
+      runtimeConfig: deps.runtimeConfig,
+      context,
+      target: activeEmbeddingTarget(collection),
+    });
+    const settings = effectiveSearchSettings(collection, input.overrides ?? {});
+    const results: EvalQuestionResult[] = [];
+    for (const question of run.questions) {
+      const startedAt = Date.now();
+      const search = await (deps.retrieve ?? retrieveSources)(question.question, {
+        collectionId: collection.id,
+        collectionName: collection.activePhysicalCollection!,
+        k: settings.retrievalK,
+        runtimeConfig: deps.runtimeConfig,
+        embeddingProvider: embedding.provider,
+        embeddingModel: embedding.model,
+        embeddingTarget: embedding,
+        retrievalDistanceThreshold: settings.retrievalDistanceThreshold,
+        ...(settings.mmr ? { mmr: { lambda: settings.mmrLambda ?? undefined } } : {}),
+        ...(settings.rerankModel
+          ? { rerank: { model: settings.rerankModel, candidates: settings.rerankCandidates ?? undefined, minScore: settings.rerankMinScore ?? undefined } }
+          : {}),
+        ...(settings.hybridSearch ? { hybrid: { weight: settings.keywordWeight ?? null } } : {}),
+        keywordIndex: deps.keywordIndex,
+        vectorStoreAdapter: deps.vectorStoreAdapter,
+        context,
+        collectionVerified: true,
+      });
+      const passages = search.sources.flatMap((source) =>
+        source.sourcePath === undefined || source.distanceScore === undefined
+          ? []
+          : [{ sourcePath: source.sourcePath, content: source.content, distance: source.distanceScore }],
+      );
+      const elapsed = (search as { timings?: { totalMs?: number } }).timings?.totalMs ?? Date.now() - startedAt;
+      results.push(measureQuestion(question, passages, settings.retrievalDistanceThreshold, Math.round(elapsed)));
+      await deps.registry.updateEvalRunProgress({ id: run.id, progressDone: results.length });
+    }
+    await deps.registry.finishEvalRun({ id: run.id, status: "done", summary: summarizeResults(results), results });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(`[evaluation] run ${run.id} failed:`, error);
+    await deps.registry.finishEvalRun({ id: run.id, status: "failed", error: message }).catch((finishError) => {
+      console.error(`[evaluation] run ${run.id}: recording the failure failed too:`, finishError);
+    });
+  }
+}

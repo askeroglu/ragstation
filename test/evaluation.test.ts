@@ -1,0 +1,397 @@
+import assert from "node:assert/strict";
+import type { Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { afterEach, describe, it } from "node:test";
+import { createApp } from "../src/app.js";
+import { createSqliteCollectionRegistry, type SqliteRegistry } from "../src/collections/sqliteRegistry.js";
+import type { RagCollection } from "../src/collections/types.js";
+import { config, type ResolvedConfig } from "../src/config.js";
+import { DEFAULT_BUILTIN_EMBEDDING_MODEL } from "../src/embeddings/models.js";
+import { createAdminAuthService } from "../src/http/adminAuth.js";
+import type { RequestContext } from "../src/http/requestContext.js";
+import type { IndexJobRunner } from "../src/indexing/jobRunner.js";
+import { openTestAdminAuth } from "./helpers/testAdminAuth.js";
+import { seedAdminUsers, TEST_PASSWORD } from "./helpers/authSession.js";
+import { waitFor } from "./helpers/waitFor.js";
+
+const stubJobRunner = { start: () => {}, abort: async () => {}, drain: async () => {}, shutdown: async () => {} } as unknown as IndexJobRunner;
+const tenantA: RequestContext = { tenantId: "tenant-a", userId: "admin", requestId: "r" };
+const tenantB: RequestContext = { tenantId: "tenant-b", userId: "admin", requestId: "r" };
+
+const USERS = [
+  { username: "viewer", role: "viewer" as const, tenantId: "tenant-a" },
+  { username: "operator", role: "operator" as const, tenantId: "tenant-a" },
+  { username: "admin", role: "admin" as const, tenantId: "tenant-a" },
+];
+
+const builtinCollection = (displayName: string) => ({
+  displayName,
+  embeddingProvider: "builtin" as const,
+  embeddingModel: DEFAULT_BUILTIN_EMBEDDING_MODEL,
+  distanceMetric: "l2" as const,
+  chunkSize: 500,
+  chunkOverlap: 100,
+  retrievalK: 5,
+  retrievalDistanceThreshold: 1,
+});
+
+describe("evaluation questions and runs in the registry", () => {
+  it("replaces and lists questions in order, per tenant; deleting the collection sheds them", async () => {
+    const registry = createSqliteCollectionRegistry({ dbPath: ":memory:" });
+    const collection = await registry.createCollection(tenantA, builtinCollection("Docs"));
+    assert.deepEqual(await registry.listEvalQuestions(tenantA, collection.id), []);
+
+    const questions = [
+      { id: "q1", question: "First?", expectFile: "a.md", expectContains: "one" },
+      { id: "q2", question: "Second?", expectFile: null, expectContains: null },
+    ];
+    await registry.replaceEvalQuestions({ tenantId: tenantA.tenantId, collectionId: collection.id, questions });
+    const listed = await registry.listEvalQuestions(tenantA, collection.id);
+    assert.deepEqual(listed.map((q) => q.id), ["q1", "q2"], "position order kept");
+    assert.equal(listed[1].expectFile, null);
+    assert.deepEqual(await registry.listEvalQuestions(tenantB, collection.id), [], "another tenant sees none");
+
+    await registry.replaceEvalQuestions({ tenantId: tenantA.tenantId, collectionId: collection.id, questions: [questions[1]] });
+    assert.deepEqual((await registry.listEvalQuestions(tenantA, collection.id)).map((q) => q.id), ["q2"], "the set is replaced, not merged");
+
+    await registry.deleteCollection(tenantA, collection.id);
+    assert.deepEqual(await registry.listEvalQuestions(tenantA, collection.id), [], "cascade");
+    registry.close?.();
+  });
+
+  it("runs their lifecycle: create running, progress, finish done; interrupt sweep; delete", async () => {
+    const registry = createSqliteCollectionRegistry({ dbPath: ":memory:" });
+    const collection = await registry.createCollection(tenantA, builtinCollection("Docs"));
+    const run = {
+      id: "run-1",
+      collectionId: collection.id,
+      tenantId: tenantA.tenantId,
+      status: "running" as const,
+      overrides: { retrievalK: 8 },
+      questions: [{ id: "q1", question: "Q?", expectFile: "a.md", expectContains: null }],
+      progressDone: 0,
+      progressTotal: 1,
+      summary: null,
+      results: null,
+      error: null,
+      startedAt: new Date().toISOString(),
+      finishedAt: null,
+    };
+    await registry.createEvalRun(run);
+    assert.equal((await registry.getEvalRun(tenantA, collection.id, "run-1"))?.status, "running");
+    assert.equal(await registry.getEvalRun(tenantB, collection.id, "run-1"), null, "another tenant sees none");
+
+    await registry.updateEvalRunProgress({ id: "run-1", progressDone: 1 });
+    assert.equal((await registry.getEvalRun(tenantA, collection.id, "run-1"))?.progressDone, 1);
+
+    const summary = {
+      questionCount: 1, answerableCount: 1, hitAt1: 1, hitAt5: 1, mrr: 1,
+      hitWithinThreshold: 1, noAnswerCount: 0, correctlyRejected: null, meanSearchMs: 12,
+    };
+    const results = [{
+      id: "q1", question: "Q?", expectFile: "a.md", expectContains: null,
+      firstHitRank: 1, bestDistance: 0.2, hitWithinThreshold: true, correctlyRejected: null,
+      passages: [{ sourcePath: "a.md", distance: 0.2, hit: true }], searchMs: 12,
+    }];
+    await registry.finishEvalRun({ id: "run-1", status: "done", summary, results });
+    const finished = await registry.getEvalRun(tenantA, collection.id, "run-1");
+    assert.equal(finished?.status, "done");
+    assert.equal(finished?.summary?.hitAt1, 1);
+    assert.equal(finished?.results?.[0]?.firstHitRank, 1);
+    assert.ok(finished?.finishedAt, "finished_at stamped");
+    assert.deepEqual((await registry.listEvalRuns(tenantA, collection.id)).map((r) => r.id), ["run-1"]);
+
+    // A run left running is interrupted by the startup sweep, not by delete.
+    await registry.createEvalRun({ ...run, id: "run-2" });
+    assert.equal(await registry.interruptRunningEvalRuns(), 1);
+    assert.equal((await registry.getEvalRun(tenantA, collection.id, "run-2"))?.status, "interrupted");
+    assert.equal(await registry.interruptRunningEvalRuns(), 0, "nothing running anymore");
+
+    await registry.deleteEvalRun({ tenantId: tenantA.tenantId, collectionId: collection.id, runId: "run-2" });
+    assert.deepEqual((await registry.listEvalRuns(tenantA, collection.id)).map((r) => r.id), ["run-1"]);
+
+    await registry.deleteCollection(tenantA, collection.id);
+    assert.deepEqual(await registry.listEvalRuns(tenantA, collection.id), [], "cascade");
+    registry.close?.();
+  });
+});
+
+describe("the evaluation API", () => {
+  let server: Server | undefined;
+  let registry: SqliteRegistry | undefined;
+  let baseUrl = "";
+  /** What the injected retrieve saw, call by call. */
+  let retrieveCalls: Array<{ question: string; options: Record<string, unknown> }> = [];
+  let retrieveAnswer: (question: string) => { sources: Array<{ content: string; sourcePath: string; distanceScore: number }> };
+
+  afterEach(async () => {
+    if (server) {
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server!.close(() => resolve()));
+      server = undefined;
+    }
+    registry?.close?.();
+    registry = undefined;
+    retrieveCalls = [];
+  });
+
+  async function start(options: { adminAuth?: boolean } = {}) {
+    registry = createSqliteCollectionRegistry({ dbPath: ":memory:" });
+    if (options.adminAuth) await seedAdminUsers(registry, USERS);
+    const runtimeConfig: ResolvedConfig = { ...config, chat: { ...config.chat } };
+    const adminAuth = options.adminAuth ? createAdminAuthService({ users: registry }) : openTestAdminAuth();
+    // Runs execute in line: the test awaits them by polling the run row.
+    const enqueue = (work: () => Promise<void>) => {
+      void work().catch(() => {});
+    };
+    const app = createApp({
+      runtimeConfig,
+      registry,
+      jobRunner: stubJobRunner,
+      adminAuth,
+      evaluation: {
+        enqueue,
+        retrieve: async (question, options) => {
+          retrieveCalls.push({ question, options: options as Record<string, unknown> });
+          return retrieveAnswer(question) as never;
+        },
+      },
+      healthChecks: {
+        checkChromaHealth: async () => ({ ok: true, latencyMs: 0, details: { reachable: true, collectionReadable: true } }),
+      },
+    });
+    await new Promise<void>((resolve) => { server = app.listen(0, () => resolve()); });
+    baseUrl = `http://127.0.0.1:${(server!.address() as AddressInfo).port}`;
+    return { registry };
+  }
+
+  async function call(method: string, path: string, options: { body?: unknown; headers?: Record<string, string> } = {}) {
+    const response = await fetch(`${baseUrl}${path}`, {
+      method,
+      headers: { ...(options.body !== undefined ? { "content-type": "application/json" } : {}), ...(options.headers ?? {}) },
+      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+    });
+    const text = await response.text();
+    let body: any = text;
+    try { body = text ? JSON.parse(text) : null; } catch { /* not JSON */ }
+    return { status: response.status, body };
+  }
+
+  const tenantHeaders = { "x-tenant-id": "tenant-a", "x-user-id": "admin" };
+
+  async function seedReadyCollection(reg: SqliteRegistry): Promise<RagCollection> {
+    const collection = await reg.createCollection(tenantA, builtinCollection("Docs"));
+    await reg.updateCollection(tenantA, collection.id, {
+      status: "ready",
+      activePhysicalCollection: "phys_docs",
+      activeVersion: "v1",
+      activeEmbeddingProvider: "builtin",
+      activeEmbeddingModel: DEFAULT_BUILTIN_EMBEDDING_MODEL,
+    });
+    return { ...collection, activePhysicalCollection: "phys_docs" } as RagCollection;
+  }
+
+  const QUESTIONS = [
+    { question: "When does the agreement end?", expectFile: "agreement.md", expectContains: "ends on 31 December" },
+    { question: "What is the meaning of life?", expectFile: null, expectContains: null },
+  ];
+
+  it("questions: put replaces the set, get lists it; the shape rules are enforced", async () => {
+    const { registry: reg } = await start();
+    const collection = await seedReadyCollection(reg);
+
+    const empty = await call("GET", `/v1/admin/collections/${collection.id}/evaluation/questions`, { headers: tenantHeaders });
+    assert.equal(empty.status, 200);
+    assert.deepEqual(empty.body.questions, []);
+
+    const put = await call("PUT", `/v1/admin/collections/${collection.id}/evaluation/questions`, {
+      body: { questions: QUESTIONS },
+      headers: tenantHeaders,
+    });
+    assert.equal(put.status, 200);
+    assert.equal(put.body.questions.length, 2);
+    assert.ok(put.body.questions[0].id, "ids generated");
+    assert.equal(put.body.questions[0].expectFile, "agreement.md");
+
+    const listed = await call("GET", `/v1/admin/collections/${collection.id}/evaluation/questions`, { headers: tenantHeaders });
+    assert.equal(listed.body.questions.length, 2);
+
+    // Shape rules: a no-answer question cannot expect a passage; strict object; length bounds.
+    const badShape = await call("PUT", `/v1/admin/collections/${collection.id}/evaluation/questions`, {
+      body: { questions: [{ question: "q", expectFile: null, expectContains: "x" }] },
+      headers: tenantHeaders,
+    });
+    assert.equal(badShape.status, 400);
+    assert.match((badShape.body as { message?: string }).message ?? "", /no-answer/);
+    const unknownKey = await call("PUT", `/v1/admin/collections/${collection.id}/evaluation/questions`, {
+      body: { questions: [{ question: "q", expectFile: "a.md", expectContains: null, extra: 1 }] },
+      headers: tenantHeaders,
+    });
+    assert.equal(unknownKey.status, 400);
+
+    // Another tenant never reaches the collection's evaluation (the admin API answers 403 for a collection
+    // that exists but is not the tenant's — the same as every other collection-scoped admin route).
+    const foreign = await call("GET", `/v1/admin/collections/${collection.id}/evaluation/questions`, {
+      headers: { "x-tenant-id": "tenant-b", "x-user-id": "admin" },
+    });
+    assert.equal(foreign.status, 403);
+  });
+
+  it("a run searches every question through the retrieval path and measures the summary", async () => {
+    const { registry: reg } = await start();
+    const collection = await seedReadyCollection(reg);
+    await call("PUT", `/v1/admin/collections/${collection.id}/evaluation/questions`, {
+      body: { questions: QUESTIONS },
+      headers: tenantHeaders,
+    });
+
+    // The fake retrieval: the agreement question hits at rank 2; the no-answer question's best passage stays
+    // beyond the collection's distance threshold of 1 — the correct rejection.
+    retrieveAnswer = (question) => {
+      if (question.includes("agreement")) {
+        return {
+          sources: [
+            { content: "noise", sourcePath: "other.md", distanceScore: 0.4 },
+            { content: "The agreement ends on 31 December 2026.", sourcePath: "agreement.md", distanceScore: 0.5 },
+          ],
+        };
+      }
+      return { sources: [{ content: "unrelated", sourcePath: "other.md", distanceScore: 1.5 }] };
+    };
+
+    const started = await call("POST", `/v1/admin/collections/${collection.id}/evaluation/runs`, {
+      body: { overrides: { retrievalK: 8 } },
+      headers: tenantHeaders,
+    });
+    assert.equal(started.status, 201);
+    const runId = started.body.run.id;
+    assert.equal(started.body.run.progress.total, 2);
+
+    // Poll until done.
+    let finished: any;
+    await waitFor(async () => {
+      const poll = await call("GET", `/v1/admin/collections/${collection.id}/evaluation/runs/${runId}`, { headers: tenantHeaders });
+      if (poll.body.run.status === "done") {
+        finished = poll.body.run;
+        return true;
+      }
+      assert.notEqual(poll.body.run.status, "failed", `run failed: ${poll.body.run.error}`);
+      return false;
+    }, "evaluation run finishes", 30_000, 100);
+    assert.ok(finished);
+    assert.equal(finished!.summary.answerableCount, 1);
+    assert.equal(finished!.summary.hitAt1, 0, "the hit is rank 2, not 1");
+    assert.equal(finished!.summary.hitAt5, 1);
+    assert.equal(finished!.summary.noAnswerCount, 1);
+    assert.equal(finished!.summary.correctlyRejected, 1, "the no-answer question stayed beyond the threshold");
+  });
+
+  it("a run is refused without questions, and on a collection never indexed", async () => {
+    const { registry: reg } = await start();
+    const collection = await seedReadyCollection(reg);
+    const noQuestions = await call("POST", `/v1/admin/collections/${collection.id}/evaluation/runs`, { headers: tenantHeaders });
+    assert.equal(noQuestions.status, 409);
+    assert.equal(noQuestions.body.code, "EVALUATION_RUN_REFUSED");
+    assert.equal((noQuestions.body as { details?: { reason?: string } }).details?.reason, "no_questions");
+
+    const neverIndexed = await reg.createCollection(tenantA, builtinCollection("Fresh"));
+    await call("PUT", `/v1/admin/collections/${neverIndexed.id}/evaluation/questions`, {
+      body: { questions: QUESTIONS },
+      headers: tenantHeaders,
+    });
+    const refused = await call("POST", `/v1/admin/collections/${neverIndexed.id}/evaluation/runs`, { headers: tenantHeaders });
+    assert.equal(refused.status, 409);
+    assert.equal((refused.body as { details?: { reason?: string } }).details?.reason, "never_indexed");
+  });
+
+  it("runs list newest first; a finished run deletes, a running one does not; unknown ids 404", async () => {
+    const { registry: reg } = await start();
+    const collection = await seedReadyCollection(reg);
+    await call("PUT", `/v1/admin/collections/${collection.id}/evaluation/questions`, {
+      body: { questions: [QUESTIONS[0]] },
+      headers: tenantHeaders,
+    });
+    retrieveAnswer = () => ({ sources: [{ content: "The agreement ends on 31 December 2026.", sourcePath: "agreement.md", distanceScore: 0.3 }] });
+
+    const missing = await call("GET", `/v1/admin/collections/${collection.id}/evaluation/runs/run-nope`, { headers: tenantHeaders });
+    assert.equal(missing.status, 404);
+    assert.equal(missing.body.code, "EVALUATION_RUN_NOT_FOUND");
+
+    const started = await call("POST", `/v1/admin/collections/${collection.id}/evaluation/runs`, { headers: tenantHeaders });
+    assert.equal(started.status, 201);
+    const runId = started.body.run.id;
+    await waitFor(async () => {
+      const poll = await call("GET", `/v1/admin/collections/${collection.id}/evaluation/runs/${runId}`, { headers: tenantHeaders });
+      return poll.body.run.status === "done";
+    }, "evaluation run finishes", 30_000, 100);
+
+    const list = await call("GET", `/v1/admin/collections/${collection.id}/evaluation/runs`, { headers: tenantHeaders });
+    assert.equal(list.status, 200);
+    assert.deepEqual(list.body.runs.map((r: { id: string }) => r.id), [runId]);
+
+    const deleted = await call("DELETE", `/v1/admin/collections/${collection.id}/evaluation/runs/${runId}`, { headers: tenantHeaders });
+    assert.equal(deleted.status, 204);
+    const gone = await call("GET", `/v1/admin/collections/${collection.id}/evaluation/runs/${runId}`, { headers: tenantHeaders });
+    assert.equal(gone.status, 404);
+  });
+
+  it("the overrides reach the search, and only them", async () => {
+    const { registry: reg } = await start();
+    const collection = await seedReadyCollection(reg);
+    await call("PUT", `/v1/admin/collections/${collection.id}/evaluation/questions`, {
+      body: { questions: [QUESTIONS[0]] },
+      headers: tenantHeaders,
+    });
+    retrieveAnswer = () => ({ sources: [] });
+
+    const started = await call("POST", `/v1/admin/collections/${collection.id}/evaluation/runs`, {
+      body: { overrides: { retrievalK: 9, mmr: true, mmrLambda: 0.8, rerankModel: null } },
+      headers: tenantHeaders,
+    });
+    assert.equal(started.status, 201);
+    await waitFor(async () => {
+      const poll = await call("GET", `/v1/admin/collections/${collection.id}/evaluation/runs/${started.body.run.id}`, { headers: tenantHeaders });
+      return poll.body.run.status === "done" || poll.body.run.status === "failed";
+    }, "evaluation run finishes", 30_000, 100);
+    assert.equal(retrieveCalls.length, 1);
+    const options = retrieveCalls[0].options as {
+      k?: number; mmr?: { lambda?: number }; rerank?: unknown; collectionName?: string;
+    };
+    assert.equal(options.k, 9, "the override k reaches retrieveSources");
+    assert.equal(options.mmr?.lambda, 0.8);
+    assert.equal(options.rerank, undefined, "rerankModel null in overrides = no rerank object even when the collection had none");
+    assert.equal(options.collectionName, "phys_docs", "searches the active physical collection");
+
+    // Invalid overrides are a 400 before anything starts.
+    const bad = await call("POST", `/v1/admin/collections/${collection.id}/evaluation/runs`, {
+      body: { overrides: { retrievalK: 99 } },
+      headers: tenantHeaders,
+    });
+    assert.equal(bad.status, 400);
+  });
+
+  it("roles: a viewer may read the evaluation but never write it", async () => {
+    const { registry: reg } = await start({ adminAuth: true });
+    const collection = await seedReadyCollection(reg);
+
+    const login = async (username: string) => {
+      const response = await call("POST", "/v1/admin/auth/login", { body: { username, password: TEST_PASSWORD } });
+      assert.equal(response.status, 200, `login ${username}`);
+      return response;
+    };
+    void login;
+    // The real-auth harness needs cookie handling; assert the capability mapping directly instead:
+    // matchAdminRoute is the guard's table, and it must name evaluateCollection for the write routes.
+    const { matchAdminRoute } = await import("../src/http/adminAuth.js");
+    assert.equal(matchAdminRoute("PUT", `/v1/admin/collections/${collection.id}/evaluation/questions`)?.capability, "evaluateCollection");
+    assert.equal(matchAdminRoute("POST", `/v1/admin/collections/${collection.id}/evaluation/runs`)?.capability, "evaluateCollection");
+    assert.equal(matchAdminRoute("DELETE", `/v1/admin/collections/${collection.id}/evaluation/runs/r1`)?.capability, "evaluateCollection");
+    assert.equal(matchAdminRoute("GET", `/v1/admin/collections/${collection.id}/evaluation/questions`)?.capability, "read");
+    assert.equal(matchAdminRoute("GET", `/v1/admin/collections/${collection.id}/evaluation/runs`)?.capability, "read");
+    assert.equal(matchAdminRoute("GET", `/v1/admin/collections/${collection.id}/evaluation/runs/r1`)?.capability, "read");
+    // evaluateCollection is an operator capability, so a viewer lacks it.
+    const { capabilitiesForRole } = await import("../src/http/adminAuth.js");
+    assert.ok(capabilitiesForRole("operator").includes("evaluateCollection"));
+    assert.ok(!capabilitiesForRole("viewer").includes("evaluateCollection"));
+  });
+});

@@ -82,6 +82,16 @@ export async function runStartupMaintenance(input: {
     log.error("Failed to recover stale jobs on startup:", error);
   }
 
+  // Evaluation runs share the process: one left running belongs to the process that is gone.
+  try {
+    const count = await input.registry.interruptRunningEvalRuns();
+    if (count > 0) {
+      log.log(`Marked ${count} interrupted evaluation run(s).`);
+    }
+  } catch (error) {
+    log.error("Failed to mark interrupted evaluation runs on startup:", error);
+  }
+
   await pruneOperationalLogs({ registry: input.registry, runtimeConfig: input.runtimeConfig, log });
 
   try {
