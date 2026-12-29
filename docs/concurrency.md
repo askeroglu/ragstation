@@ -80,6 +80,10 @@ Retrieval is RAGStation's own work and everything above applies to it. Answers (
 - How fast answers come depends on the LLM server and its hardware; RAGStation does not promise it.
 - `GET /v1/admin/server-info` returns this statement as `generation.note`, so clients can show it; `GET /v1/admin/runtime` → `generation` shows each chat service's answers in progress and waiting.
 
+## Evaluation runs
+
+An [evaluation run](./admin_api_endpoints.md#evaluation) searches its questions one after another, and one run at a time on the whole server. Its searches go through the same queues as live ones, with the same priority: at most one of them is in flight, and the queue wait (`queueTimeoutMs`) applies to it too — a search that runs out of it fails the run.
+
 ## Who sets what
 
 The three kinds of setting (machine, server-wide, per service) and where each is changed are in [configuration.md](./configuration.md#concurrency-settings-who-sets-what).

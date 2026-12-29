@@ -1019,11 +1019,11 @@ The retrieval half of it has an answer. `npm run eval` ([scripts/eval.ts](../scr
 
 What it does not do is the rest of the question:
 
-- it reads one corpus — a fictional handbook in every format — with the built-in model only, so it says nothing about a collection of your own documents or about another embedding model's ranking
+- it reads one corpus — a fictional handbook in every format — with the built-in model only, so it says nothing about a collection of your own documents (the evaluation endpoints below close that) or about another embedding model's ranking
 - it measures retrieval, never a generated answer: no answer is produced and no answer quality is judged
 - it is a script an operator runs, not part of `npm test` or of CI (it downloads the built-in model once), so no change is refused by it automatically
 
-Running an evaluation on a collection of your own documents is planned ([roadmap.md](./roadmap.md#next)).
+A collection of your own documents is evaluated over the API: it carries an evaluation question set and a run searches every question through the real retrieval path — with per-run overrides of the retrieval settings — and measures hit@1/hit@5/MRR, correct rejections and timings (`/v1/admin/collections/:id/evaluation/...`, [docs/admin_api_endpoints.md](./admin_api_endpoints.md#evaluation); the code: [src/evaluation/](../src/evaluation/)). The hit rule is deliberately the one of `npm run eval`; what the run adds is that it measures the collection as deployed, active index and settings included, rather than a corpus rebuilt in one process. Its panel half (writing the questions there, comparing runs side by side) is planned ([roadmap.md](./roadmap.md#next)). It still measures retrieval, not answers.
 
 Result:
 
@@ -1180,7 +1180,7 @@ In this definition these claims are true:
 
 But these claims are not yet true:
 
-- there is a measured quality assurance beyond the retrieval evaluation of `npm run eval` (see 11.1: answer quality is not measured, and nothing on your own documents is)
+- there is a measured quality assurance beyond the retrieval evaluations (see 11.1: retrieval on your own documents is measured over the API; answer quality is not measured)
 - production hardening is complete
 - test coverage has been measured and found sufficient (tests exist; coverage is not measured)
 - mature retrieval observability exists
@@ -1203,7 +1203,7 @@ So the goal of "defining and implementing Vanilla RAG as a backend" has largely 
 
 The remaining gaps are more about system maturity than about the core architecture:
 
-- answer quality, and an evaluation of your own documents (retrieval quality on the built-in corpus is measured: `npm run eval`, see 11.1)
+- answer quality (retrieval quality is measured: `npm run eval` on the built-in corpus, and the evaluation endpoints on your own documents — see 11.1)
 - measuring test coverage (tests exist; coverage measurement does not)
 - richer retrieval (metadata filters, reranking, hybrid search, MMR diversity and neighbouring passages exist) and more file formats
 - richer observability (metrics)

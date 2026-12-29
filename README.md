@@ -40,6 +40,7 @@ Who it is for:
 - **Hybrid search for exact terms (Optional).** Keyword search next to the search by meaning, so product codes, article numbers and names are found, and Turkish word endings are understood; both results are merged into one ranked list. [details](docs/user_api_endpoints.md#hybrid-search)
 - **Neighbouring passages (Optional).** Each passage found is also returned merged with the chunks just before and after it (`context`), so an answer does not stop at a chunk edge. [details](docs/user_api_endpoints.md#neighbouring-passages)
 - **Varied passages instead of near-copies (Optional).** A collection can re-pick the passages its search already fetched by Maximal Marginal Relevance, so the first results are not near-copies of one passage; the trade-off between relevance and variety (`mmrLambda`) is the collection's own, measured before it is anyone's default. [details](docs/user_api_endpoints.md#mmr-diversity)
+- **Evaluate search on your own documents (over the API).** Write questions with the document that answers each, run them against a collection with different retrieval settings, and compare how often the right passage was found ([evaluation](docs/admin_api_endpoints.md#evaluation)).
 - **Results that say what they left out.** `thresholdLeftOut` and `nearestLeftOutDistance` say what the distance threshold removed, and a passage whose text repeats a better-ranked one is left out. [details](docs/user_api_endpoints.md#post-v1ragcollectionscollectionidretrieve)
 
 ### Answers (Optional)
