@@ -67,7 +67,7 @@ describe("buildKeywordQuery", () => {
   });
 
   it("dedupes keeping the first occurrence", () => {
-    assert.equal(buildKeywordQuery("Izin izin IZIN gunu izin"), '"iz" OR "izin"* OR "gunu"*');
+    assert.equal(buildKeywordQuery("Izin izin IZIN gunu izin"), '"izin"* OR "gunu"*');
   });
 
   it("carries an inflected word in two forms: its stem and the word as typed", () => {
@@ -82,6 +82,9 @@ describe("buildKeywordQuery", () => {
     // token length, so the stem can never be asked for; the word as typed still matches itself.
     assert.equal(buildKeywordQuery("günü"), '"gunu"*');
     assert.equal(buildKeywordQuery("line"), '"line"*');
+    // Two letters are another word, not a family: "deniz" stems to "de", "müdür" to "mü", "line5" to "l5".
+    assert.equal(buildKeywordQuery("Deniz müdür line5"), '"deniz"* OR "mudur"* OR "line5"*');
+    assert.equal(normalizeAndStemForKeywords("Deniz müdür line5"), "deniz mudur line5");
   });
 
   it("counts words, not forms, against the 32-word limit", () => {
@@ -94,6 +97,25 @@ describe("buildKeywordQuery", () => {
     for (const word of ["sözleşmesinde", "İzinlerinizi", "çalışanların"]) {
       assert.equal(buildKeywordQuery(word.normalize("NFD")), buildKeywordQuery(word), word);
       assert.equal(normalizeAndStemForKeywords(word.normalize("NFD")), normalizeAndStemForKeywords(word), word);
+    }
+  });
+
+  it("keeps words whole in scripts that write with combining marks", () => {
+    const cases: [string, string, string][] = [
+      ["Hindi", "हिन्दी भाषा की नीति", "भाषा नीति"],
+      ["Bengali", "বাংলা ভাষার নিয়ম", "বাংলা নিয়ম"],
+      ["Tamil", "தமிழ் மொழி விதி", "தமிழ் மொழி"],
+      ["Arabic with harakat, plain text", "محمد رسول", "مُحَمَّد"],
+      ["Hebrew with niqqud", "שָׁלוֹם עולם", "שָׁלוֹם"],
+      ["a mark that does not compose", "a q\u0307uote here", "q\u0307uote"],
+    ];
+    for (const [name, text, question] of cases) {
+      const index = new SqliteKeywordIndex(":memory:");
+      index.addChunks("p", [chunk("1", text)]);
+      const query = buildKeywordQuery(question);
+      assert.ok(query, name);
+      assert.deepEqual(index.search("p", query!, 5).map((hit) => hit.id), ["1"], name);
+      index.close();
     }
   });
 

@@ -3,12 +3,14 @@ import { stemTurkish } from "./stemming.js";
 const MAX_QUERY_TOKENS = 32;
 const MIN_TOKEN_LENGTH = 2;
 const PREFIX_MIN_LENGTH = 3;
+/** A shorter stem is more often another word than a family of inflections. */
+const MIN_STEM_LENGTH = 3;
 /** How many words' stems are remembered; the cache starts over when it is full. */
 export const STEM_CACHE_LIMIT = 50_000;
 
 /**
- * Index writes are synchronous on the server's main thread, and the stemmer is slow beside the folding (about
- * 300 ms for one write slice of a build without this cache). Text repeats its words, so most are looked up.
+ * Index writes are synchronous on the server's main thread, and the stemmer is slow beside the folding.
+ * Text repeats its words, so most are looked up.
  */
 export const stemCache = new Map<string, string>();
 
@@ -44,16 +46,23 @@ export function normalizeForKeywords(text: string): string {
   return foldDiacritics(foldCase(text));
 }
 
+/** A word, combining marks included: many scripts write vowels as marks, and cutting there would cut the word. */
+const WORD = /[\p{L}\p{M}\p{N}]+/gu;
+
 /**
- * The stem of each letter run of a lowercase token. A stem shorter than the question tokenizer's minimum is one
- * the question side is forbidden to ask for ("line" stems to "l" through a chance harmony fit), so such a run is
- * left as written.
+ * The forms of one case-folded word that are indexed and asked for: its stem and the word as written, both
+ * without diacritics; one form when they are the same. A stem under MIN_STEM_LENGTH is not used: "deniz" stems
+ * to "de" and "müdür" to "mü", which are other words, and very common ones. A word that keeps a combining mark
+ * after NFC is not Turkish and is not stemmed.
  */
-function stemToken(token: string): string {
-  return token.replace(/[\p{L}]+/gu, (letters) => {
-    const stem = cachedStem(letters);
-    return stem.length < MIN_TOKEN_LENGTH && letters.length >= MIN_TOKEN_LENGTH ? letters : stem;
-  });
+function wordForms(word: string): string[] {
+  const written = foldDiacritics(word);
+  if (/\p{M}/u.test(word)) return [written];
+  const stem = foldDiacritics(word.replace(/\p{L}+/gu, (letters) => {
+    const candidate = cachedStem(letters);
+    return candidate.length < MIN_STEM_LENGTH ? letters : candidate;
+  }));
+  return stem === written ? [written] : [stem, written];
 }
 
 /**
@@ -68,11 +77,7 @@ function stemToken(token: string): string {
  * and "politikalar" are two different files and must not fold into one.
  */
 export function normalizeAndStemForKeywords(text: string): string {
-  return foldCase(text).replace(/[\p{L}\p{M}\p{N}]+/gu, (token) => {
-    const stem = foldDiacritics(stemToken(token));
-    const written = foldDiacritics(token);
-    return stem === written ? written : `${stem} ${written}`;
-  });
+  return foldCase(text).replace(WORD, (word) => wordForms(word).join(" "));
 }
 
 /**
@@ -82,16 +87,15 @@ export function normalizeAndStemForKeywords(text: string): string {
  * from costing recall:
  *   - indexes built before stemming shipped, whose terms are inflected forms — a hardened stem ("kitap") is not
  *     a prefix of the soft form stored there ("kitabi"), so the stem alone would miss what used to match;
- *   - words whose stem is too short to use ("günü" stems to "g", under the minimum length) — the word as typed
- *     still matches itself;
+ *   - words whose stem is too short to use ("günü" stems to "g") — the word as typed still matches itself;
  *   - over-stemmed pairs the reference stemmer does not actually join.
  * The 32-word limit counts words, not their forms, so a question uses at most 64 terms.
  * The extra terms cost little: an OR term that matches nothing changes nothing, and the word as typed is longer
  * and more specific than its stem, so it matches less, not more. Returns null when no usable word is left.
- * Tokens hold only letters and digits, so quoting them is safe.
+ * The forms hold only letters and digits, so quoting them is safe.
  */
 export function buildKeywordQuery(question: string): string | null {
-  const tokens = foldCase(question).match(/[\p{L}\p{N}]+/gu) ?? [];
+  const tokens = foldCase(question).match(WORD) ?? [];
   const seen = new Set<string>();
   const parts: string[] = [];
   let words = 0;
@@ -102,8 +106,7 @@ export function buildKeywordQuery(question: string): string | null {
   };
   for (const token of tokens) {
     const before = parts.length;
-    push(foldDiacritics(token.replace(/[\p{L}]+/gu, (letters) => cachedStem(letters))));
-    push(foldDiacritics(token));
+    for (const form of wordForms(token)) push(form);
     if (parts.length > before) words += 1;
     if (words >= MAX_QUERY_TOKENS) break;
   }
