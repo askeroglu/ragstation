@@ -6,8 +6,6 @@ import type { EvalOverrides } from "./types.js";
 
 /** k is bounded as the collection's own retrievalK is. */
 export const EVAL_MAX_RETRIEVAL_K = 20;
-/** How many questions one run searches: enough to mean something, bounded so a run finishes in minutes. */
-export const EVAL_MAX_QUESTIONS = 100;
 
 /**
  * Validates the overrides of an evaluation run against the same ranges a collection's settings carry. Returns

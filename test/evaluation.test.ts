@@ -5,6 +5,7 @@ import { afterEach, describe, it } from "node:test";
 import { createApp } from "../src/app.js";
 import { createSqliteCollectionRegistry, type SqliteRegistry } from "../src/collections/sqliteRegistry.js";
 import type { RagCollection } from "../src/collections/types.js";
+import { MAX_EVAL_RUNS_KEPT } from "../src/evaluation/types.js";
 import { config, type ResolvedConfig } from "../src/config.js";
 import { DEFAULT_BUILTIN_EMBEDDING_MODEL } from "../src/embeddings/models.js";
 import { createAdminAuthService } from "../src/http/adminAuth.js";
@@ -112,6 +113,25 @@ describe("evaluation questions and runs in the registry", () => {
 
     await registry.deleteCollection(tenantA, collection.id);
     assert.deepEqual(await registry.listEvalRuns(tenantA, collection.id), [], "cascade");
+    registry.close?.();
+  });
+});
+
+describe("how many runs are kept", () => {
+  it("a new run sheds the oldest finished one beyond the limit", async () => {
+    const registry = createSqliteCollectionRegistry({ dbPath: ":memory:" });
+    const collection = await registry.createCollection(tenantA, builtinCollection("Docs"));
+    for (let i = 0; i < MAX_EVAL_RUNS_KEPT + 3; i += 1) {
+      await registry.createEvalRun({
+        id: `run-${i}`, collectionId: collection.id, tenantId: tenantA.tenantId, status: "done", overrides: null,
+        questions: [], progressDone: 0, progressTotal: 0, summary: null, results: null, error: null,
+        startedAt: new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString(), finishedAt: null,
+      });
+    }
+    const runs = await registry.listEvalRuns(tenantA, collection.id);
+    assert.equal(runs.length, MAX_EVAL_RUNS_KEPT);
+    assert.equal(runs[0].id, `run-${MAX_EVAL_RUNS_KEPT + 2}`);
+    assert.equal(runs.at(-1)!.id, "run-3", "the three oldest are gone");
     registry.close?.();
   });
 });
@@ -314,6 +334,30 @@ describe("the evaluation API", () => {
     const refused = await call("POST", `/v1/admin/collections/${neverIndexed.id}/evaluation/runs`, { headers: tenantHeaders });
     assert.equal(refused.status, 409);
     assert.equal((refused.body as { details?: { reason?: string } }).details?.reason, "never_indexed");
+  });
+
+  it("one run per collection at a time: a second start is refused, and nothing queues behind it", async () => {
+    const { registry: reg } = await start();
+    const collection = await seedReadyCollection(reg);
+    await call("PUT", `/v1/admin/collections/${collection.id}/evaluation/questions`, {
+      body: { questions: [QUESTIONS[0]] },
+      headers: tenantHeaders,
+    });
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    retrieveAnswer = () => gate.then(() => ({ sources: [] })) as never;
+
+    const url = `/v1/admin/collections/${collection.id}/evaluation/runs`;
+    const first = await call("POST", url, { headers: tenantHeaders });
+    assert.equal(first.status, 201);
+    const second = await call("POST", url, { headers: tenantHeaders });
+    assert.equal(second.status, 409);
+    assert.equal(second.body.code, "EVALUATION_RUN_REFUSED");
+    assert.equal(second.body.details.reason, "run_active");
+    release();
+    await waitFor(async () => (await call("GET", `${url}/${first.body.run.id}`, { headers: tenantHeaders })).body.run.status === "done",
+      "first run finishes", 30_000, 50);
+    assert.equal((await call("POST", url, { headers: tenantHeaders })).status, 201, "a finished run frees the collection");
   });
 
   it("runs list newest first; a finished run deletes, a running one does not; unknown ids 404", async () => {

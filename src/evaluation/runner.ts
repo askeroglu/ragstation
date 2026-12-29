@@ -49,7 +49,8 @@ function defaultEnqueue(work: () => Promise<void>): void {
 /**
  * Creates the run row with a snapshot of the collection's current evaluation questions and starts the search
  * in the background. Returns the run as created; the caller answers it and the client polls for progress.
- * Throws when the collection has no questions or no active index.
+ * Throws when the collection has no questions, no active index or a run that has not finished (one per
+ * collection, which also bounds the queue).
  */
 export async function startEvalRun(
   deps: EvalRunnerDeps,
@@ -81,7 +82,15 @@ export async function startEvalRun(
     startedAt: new Date().toISOString(),
     finishedAt: null,
   };
-  await deps.registry.createEvalRun({ ...run, tenantId: context.tenantId });
+  try {
+    await deps.registry.createEvalRun({ ...run, tenantId: context.tenantId });
+  } catch (error) {
+    // The registry's partial unique index: one running run per collection.
+    if ((error as { code?: unknown }).code === "SQLITE_CONSTRAINT_UNIQUE") {
+      throw new EvalRunRefusedError("run_active", "An evaluation run of this collection has not finished yet. Wait for it.");
+    }
+    throw error;
+  }
   (deps.enqueue ?? defaultEnqueue)(() => executeEvalRun(deps, input, run));
   return run;
 }
@@ -89,7 +98,7 @@ export async function startEvalRun(
 /** The run could not start, with the reason a client can act on (mapped to a 409 by the route). */
 export class EvalRunRefusedError extends Error {
   constructor(
-    public readonly code: "no_questions" | "never_indexed",
+    public readonly code: "no_questions" | "never_indexed" | "run_active",
     message: string,
   ) {
     super(message);

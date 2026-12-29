@@ -3,7 +3,7 @@ import path from "node:path";
 import { randomBytes, randomUUID } from "node:crypto";
 import Database from "better-sqlite3";
 import { assertDatabaseWritable } from "../db/writableCheck.js";
-import type { EvalQuestion, EvalQuestionResult, EvalRun, EvalSummary } from "../evaluation/types.js";
+import { MAX_EVAL_RUNS_KEPT, type EvalQuestion, type EvalQuestionResult, type EvalRun, type EvalSummary } from "../evaluation/types.js";
 import type { DistanceMetric } from "../config.js";
 import type { SourceFileStamp } from "../documents/collectionFiles.js";
 import type { EmbeddingProvider } from "../embeddings/models.js";
@@ -494,6 +494,9 @@ function initializeSchema(db: SqliteDatabase): void {
       started_at TEXT NOT NULL,
       finished_at TEXT
     );
+
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_collection_eval_runs_one_running
+      ON collection_eval_runs (collection_id) WHERE status = 'running';
 
     CREATE TABLE IF NOT EXISTS index_job_events (
       id TEXT PRIMARY KEY,
@@ -1125,19 +1128,28 @@ class SqliteCollectionRegistry implements CollectionRegistry, AdminUserStore, Se
   }
 
   async createEvalRun(run: EvalRun & { tenantId: string }): Promise<void> {
-    this.db.prepare(
-      `INSERT INTO collection_eval_runs
-         (id, collection_id, tenant_id, status, overrides_json, questions_json, progress_done, progress_total, summary_json, results_json, error, started_at, finished_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      run.id, run.collectionId, run.tenantId, run.status,
-      run.overrides === null ? null : JSON.stringify(run.overrides),
-      JSON.stringify(run.questions),
-      run.progressDone, run.progressTotal,
-      run.summary === null ? null : JSON.stringify(run.summary),
-      run.results === null ? null : JSON.stringify(run.results),
-      run.error, run.startedAt, run.finishedAt,
-    );
+    const transaction = this.db.transaction(() => {
+      // The oldest finished runs make room: with the new one, MAX_EVAL_RUNS_KEPT stay.
+      this.db.prepare(
+        `DELETE FROM collection_eval_runs WHERE collection_id = ? AND status <> 'running' AND id NOT IN (
+           SELECT id FROM collection_eval_runs WHERE collection_id = ? AND status <> 'running'
+           ORDER BY started_at DESC, rowid DESC LIMIT ?)`,
+      ).run(run.collectionId, run.collectionId, MAX_EVAL_RUNS_KEPT - 1);
+      this.db.prepare(
+        `INSERT INTO collection_eval_runs
+           (id, collection_id, tenant_id, status, overrides_json, questions_json, progress_done, progress_total, summary_json, results_json, error, started_at, finished_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        run.id, run.collectionId, run.tenantId, run.status,
+        run.overrides === null ? null : JSON.stringify(run.overrides),
+        JSON.stringify(run.questions),
+        run.progressDone, run.progressTotal,
+        run.summary === null ? null : JSON.stringify(run.summary),
+        run.results === null ? null : JSON.stringify(run.results),
+        run.error, run.startedAt, run.finishedAt,
+      );
+    });
+    transaction();
   }
 
   async updateEvalRunProgress(input: { id: string; progressDone: number }): Promise<void> {

@@ -24,8 +24,6 @@ export const MAX_EVAL_QUESTION_LENGTH = 1000;
 export const MAX_EVAL_PHRASE_LENGTH = 500;
 /** A file name, or a folder-relative path of a folder collection. */
 export const MAX_EVAL_FILE_LENGTH = 1000;
-/** Finished runs are kept so they can be compared; the oldest ones beyond this count are shed. */
-export const MAX_EVAL_RUNS_KEPT = 50;
 
 const questionInputSchema = z.strictObject({
   question: z.string().trim().min(1).max(MAX_EVAL_QUESTION_LENGTH),

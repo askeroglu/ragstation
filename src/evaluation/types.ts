@@ -9,6 +9,12 @@
  * shape (it would need a second index, not a second search).
  */
 
+/**
+ * How many runs of one collection are kept, so they can be compared: starting one more sheds the oldest finished
+ * run. A run holds up to every question's passages, so without a bound the registry would grow with each run.
+ */
+export const MAX_EVAL_RUNS_KEPT = 50;
+
 /** One evaluation question of a collection. */
 export type EvalQuestion = {
   /** Stable within the collection (client-given or generated), so runs can be compared per question. */
