@@ -1,15 +1,19 @@
 import type { EvalQuestion, EvalQuestionResult, EvalSummary } from "./types.js";
 
-/** The expected file of a question matches a passage's source path: by full name or folder-relative tail. */
+/**
+ * The expected file of a question matches a passage's source path: by full name or folder-relative tail. In a
+ * folder collection a bare name therefore also matches a file of that name in a subfolder.
+ */
 export function matchesExpectedFile(sourcePath: string, expectedFile: string): boolean {
-  const normalized = sourcePath.replaceAll("\\", "/");
-  const expected = expectedFile.replaceAll("\\", "/");
+  const fold = (name: string) => name.normalize("NFC").replaceAll("\\", "/");
+  const normalized = fold(sourcePath);
+  const expected = fold(expectedFile);
   return normalized === expected || normalized.endsWith(`/${expected}`) || normalized.split("/").pop() === expected;
 }
 
 /** Whitespace-normalised, case-insensitive containment — the retrieval evaluation's own phrase rule. */
 export function textContains(text: string, phrase: string): boolean {
-  const fold = (s: string) => s.replace(/\s+/g, " ").toLowerCase();
+  const fold = (s: string) => s.normalize("NFC").toLowerCase().replace(/\s+/g, " ");
   return fold(text).includes(fold(phrase));
 }
 

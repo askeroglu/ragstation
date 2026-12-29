@@ -1186,7 +1186,11 @@ class SqliteCollectionRegistry implements CollectionRegistry, AdminUserStore, Se
 
   async listEvalRuns(context: Pick<RequestContext, "tenantId">, collectionId: string): Promise<EvalRun[]> {
     const rows = this.db
-      .prepare("SELECT * FROM collection_eval_runs WHERE collection_id = ? AND tenant_id = ? ORDER BY started_at DESC, rowid DESC")
+      .prepare(
+        // Without the results and the questions: they can be large, and a list shows neither.
+        `SELECT id, collection_id, status, overrides_json, progress_done, progress_total, summary_json, error, started_at, finished_at
+         FROM collection_eval_runs WHERE collection_id = ? AND tenant_id = ? ORDER BY started_at DESC, rowid DESC`,
+      )
       .all(collectionId, context.tenantId) as Array<Record<string, unknown>>;
     return rows.map((row) => evalRunFromRow(row));
   }

@@ -1454,7 +1454,7 @@ Opens one document in its own bytes, streamed — the route behind the **Open** 
 
 `npm run eval` measures retrieval on the built-in test corpus; the question an operator actually has — does search find the right passage in **my** documents, and which settings suit **this** collection best — is what these routes answer. A collection carries an **evaluation question set**: what a user would ask, the document the answer is expected in, and a phrase the answering passage must contain. An **evaluation run** searches every question through the real retrieval path — the same `retrieveSources` a live `/retrieve` uses, embeddings, vector store, keyword index, reranker, MMR and all — against the collection's active index, and measures how often the right passage would have been found.
 
-- **The hit rule is the one of `npm run eval`.** A passage is a hit when it comes from the expected document and — when the question names a phrase — its text contains the phrase, matched case-insensitive and whitespace-normalised. The expected file matches by full name or folder-relative tail, either separator. One difference when comparing numbers: a run searches as `/retrieve` does, so passages beyond the distance threshold are never among its results, while `npm run eval` without `--hybrid` ranks them too (its `hit<=thr` column is the comparable one).
+- **The hit rule is the one of `npm run eval`.** A passage is a hit when it comes from the expected document and — when the question names a phrase — its text contains the phrase, matched case-insensitive and whitespace-normalised. The expected file matches by full name or folder-relative tail, either separator, so in a folder collection a bare name also matches a file of that name in a subfolder. Upper and lower case follow the general Unicode rule, not the Turkish one: write a phrase with `İ` or `ı` in the case the document has. The questions, phrases and results are kept in the registry whatever the audit settings say, and every signed-in role can read them. One difference when comparing numbers: a run searches as `/retrieve` does, so passages beyond the distance threshold are never among its results, while `npm run eval` without `--hybrid` ranks them too (its `hit<=thr` column is the comparable one).
 - **A no-answer question** (`expectFile: null`) measures the other half: the documents hold no answer, and the question is correctly rejected when every passage stays beyond the distance threshold — what `/query` relies on not to invent answers (a reranker's minimum score that leaves nothing also counts). It never hits, and `expectContains` must be null for it (`400 INVALID_REQUEST_BODY` otherwise).
 - **Runs measure the collection as deployed.** A run never reimplements the search and never overrides the embedding: queries must use the model the active index was built with (comparing embedding models is a second index, not a second search). What a run may override is the query-time retrieval settings — `overrides` in the start request lays them over the collection's own for that run only: absent keys keep the collection's values, an explicit `null` means the default or the feature off (a run can switch the reranker off even when the collection has one). Two runs of one question set answer which settings suit the collection best.
 - **Asynchronous, one at a time.** `POST` answers the run in status `running` (also while it waits for another collection's run); poll the detail for `progress.done`/`progress.total`, then `done` with the summary and per-question results, `failed` with the error, or `interrupted` (the server stopped mid-run). Runs of one server execute one after another, since their searches share the embedding scheduler with live traffic. A collection has at most one unfinished run; it cannot be cancelled, only ended by deleting the collection or restarting the server.
@@ -1465,7 +1465,7 @@ Opens one document in its own bytes, streamed — the route behind the **Open** 
 
 ### `GET /v1/admin/collections/:collectionId/evaluation/questions`
 
-The collection's evaluation questions, in their order: `[{ id, question, expectFile, expectContains }]`.
+The collection's evaluation questions, in their order: `{ "questions": [{ id, question, expectFile, expectContains }] }`.
 
 ### `PUT /v1/admin/collections/:collectionId/evaluation/questions`
 
@@ -1872,7 +1872,7 @@ Rules:
 | `USER_NOT_FOUND` | `404` | `PATCH` / `DELETE /users/:username`: no such user |
 | `LAST_ADMIN` | `409` | The last admin can be neither demoted nor removed |
 | `PASSWORD_INVALID` | `403` | `PUT /account/password`: the current password is wrong |
-| `EVALUATION_RUN_REFUSED` | `409` | Evaluation run start: the collection has no evaluation questions (`details.reason` `no_questions`) was never indexed (`never_indexed`) or has an unfinished run (`run_active`) |
+| `EVALUATION_RUN_REFUSED` | `409` | Evaluation run start: the collection has no evaluation questions (`details.reason` `no_questions`), was never indexed (`never_indexed`) or has an unfinished run (`run_active`) |
 | `EVALUATION_RUN_NOT_FOUND` | `404` | The evaluation run does not exist for this tenant's collection |
 | `EVALUATION_RUN_ACTIVE` | `409` | A running evaluation cannot be deleted; it finishes on its own |
 | `INTERNAL_ERROR` | `500` | Required backend dependency is missing or another internal failure occurred |

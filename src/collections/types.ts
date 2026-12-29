@@ -850,7 +850,7 @@ export interface CollectionRegistry extends Partial<LocalModelStore> {
   }): Promise<void>;
   /** One evaluation run of the tenant's collection, null when unknown. */
   getEvalRun(context: Pick<RequestContext, "tenantId">, collectionId: string, runId: string): Promise<import("../evaluation/types.js").EvalRun | null>;
-  /** The collection's evaluation runs, newest first. */
+  /** The collection's evaluation runs, newest first, without their questions (empty) and results (null). */
   listEvalRuns(context: Pick<RequestContext, "tenantId">, collectionId: string): Promise<import("../evaluation/types.js").EvalRun[]>;
   /** Deletes one evaluation run. */
   deleteEvalRun(input: { tenantId: string; collectionId: string; runId: string }): Promise<void>;

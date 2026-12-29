@@ -137,12 +137,14 @@ async function executeEvalRun(
   const { collection, context } = input;
   const stillWanted = async () => (await deps.registry.getEvalRun(context, collection.id, run.id))?.status === "running";
   const readCollection = () => deps.registry.getVisibleCollection(context, collection.id);
+  let physicalCollection = collection.activePhysicalCollection!;
   try {
     if (!(await stillWanted())) return;
     // The index measured is the one active when the run's turn comes (it may have waited behind other runs); the
     // search settings are the ones of the moment the run was started.
     const indexed = await readCollection();
     if (!indexed?.activePhysicalCollection) throw new EvalRunFailure("The collection has no active index any more.");
+    physicalCollection = indexed.activePhysicalCollection;
     const embedding = await resolveEmbeddingTarget({
       registry: deps.registry,
       runtimeConfig: deps.runtimeConfig,
@@ -189,7 +191,7 @@ async function executeEvalRun(
     await deps.registry.finishEvalRun({ id: run.id, status: "done", summary: summarizeResults(results), results });
   } catch (caught) {
     // As a request answers them: a store that cannot be reached or lost the index has its own words.
-    const error = vectorStoreErrorToRagQueryError(caught, { stage: "during-request", collectionName: collection.activePhysicalCollection! }) ?? caught;
+    const error = vectorStoreErrorToRagQueryError(caught, { stage: "during-request", collectionName: physicalCollection }) ?? caught;
     const message = error instanceof EvalRunFailure || error instanceof RagQueryError || error instanceof HttpError
       ? error.message
       : "The run failed with an internal error; the server log has the details.";

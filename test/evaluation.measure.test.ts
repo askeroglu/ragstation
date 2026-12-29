@@ -29,6 +29,12 @@ describe("textContains", () => {
     assert.equal(textContains("The agreement  ends\non 31 December 2026.", "ends on 31 december"), true);
     assert.equal(textContains("nothing alike", "ends on 31 december"), false);
   });
+
+  it("reads composed and decomposed letters alike, in the text and in the file name (as npm run eval does)", () => {
+    assert.equal(textContains("Sözleşme süresi".normalize("NFD"), "sözleşme"), true);
+    assert.equal(textContains("Sözleşme süresi", "sözleşme".normalize("NFD")), true);
+    assert.equal(matchesExpectedFile("ik/sözleşme.md".normalize("NFD"), "sözleşme.md"), true);
+  });
 });
 
 describe("isHit", () => {
