@@ -12,8 +12,7 @@
  * measured on the reference vocabulary: 675 of 96,325 words, every one of them foreign. See sliceDel().
  *
  * Why a port and not a dependency: there is no maintained Turkish stemmer on npm, and the algorithm is
- * self-contained — no lexicon, no service, no model (docs/roadmap.md, keyword search that understands word
- * endings). It strips nominal verb endings and noun inflections (case, possessive, plural) with vowel-harmony
+ * self-contained — no lexicon, no service, no model. It strips nominal verb endings and noun inflections (case, possessive, plural) with vowel-harmony
  * checks, which is what a search index needs: "sözleşmesinde", "sözleşmenin" and "sözleşme" reduce to one stem.
  *
  * The input is one lowercase word with its Turkish letters intact (ç ğ ı ö ş ü): the vowel harmony checks read
