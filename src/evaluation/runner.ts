@@ -6,7 +6,7 @@ import { resolveEmbeddingTarget } from "../embeddings/services.js";
 import { HttpError } from "../http/errors.js";
 import type { RequestContext } from "../http/requestContext.js";
 import type { KeywordIndex } from "../keywordIndex/store.js";
-import { RagQueryError, retrieveSources, type RetrievalResult } from "../rag.js";
+import { RagQueryError, retrieveSources, vectorStoreErrorToRagQueryError, type RetrievalResult } from "../rag.js";
 import type { VectorStoreAdapter } from "../vectorStores/types.js";
 import { measureQuestion, summarizeResults } from "./measure.js";
 import { effectiveSearchSettings } from "./overrides.js";
@@ -187,7 +187,9 @@ async function executeEvalRun(
       await deps.registry.updateEvalRunProgress({ id: run.id, progressDone: results.length });
     }
     await deps.registry.finishEvalRun({ id: run.id, status: "done", summary: summarizeResults(results), results });
-  } catch (error) {
+  } catch (caught) {
+    // As a request answers them: a store that cannot be reached or lost the index has its own words.
+    const error = vectorStoreErrorToRagQueryError(caught, { stage: "during-request", collectionName: collection.activePhysicalCollection! }) ?? caught;
     const message = error instanceof EvalRunFailure || error instanceof RagQueryError || error instanceof HttpError
       ? error.message
       : "The run failed with an internal error; the server log has the details.";

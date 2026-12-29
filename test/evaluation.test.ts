@@ -11,6 +11,7 @@ import { DEFAULT_BUILTIN_EMBEDDING_MODEL } from "../src/embeddings/models.js";
 import { createAdminAuthService } from "../src/http/adminAuth.js";
 import type { RequestContext } from "../src/http/requestContext.js";
 import type { IndexJobRunner } from "../src/indexing/jobRunner.js";
+import { VectorStoreUnreachableError } from "../src/vectorStores/types.js";
 import { openTestAdminAuth } from "./helpers/testAdminAuth.js";
 import { loginAs, mutate, seedAdminUsers } from "./helpers/authSession.js";
 import { waitFor } from "./helpers/waitFor.js";
@@ -435,6 +436,15 @@ describe("the evaluation API", () => {
       assert.equal(run.summary, null);
     });
   }
+
+  it("a run says when the vector store cannot be reached", async () => {
+    const { reg, collection, runId } = await runWhile(async () => {
+      throw new VectorStoreUnreachableError("connect ECONNREFUSED 10.0.0.5:8000");
+    });
+    const run = await reg.getEvalRun(tenantA, collection.id, runId);
+    assert.match(run?.error ?? "", /vector store cannot be reached/);
+    assert.doesNotMatch(run?.error ?? "", /10\.0\.0\.5/);
+  });
 
   it("runs list newest first; a finished run deletes, a running one does not; unknown ids 404", async () => {
     const { registry: reg } = await start();
