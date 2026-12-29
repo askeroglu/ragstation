@@ -4,9 +4,13 @@ const MAX_QUERY_TOKENS = 32;
 const MIN_TOKEN_LENGTH = 2;
 const PREFIX_MIN_LENGTH = 3;
 
-/** Lower case with Turkish dotted and dotless i both as plain i first, so the Unicode default mapping is safe. */
+/**
+ * Lower case with Turkish dotted and dotless i both as plain i first, so the Unicode default mapping is safe.
+ * Composed (NFC) first: a decomposed "ö" is a letter and a combining mark, which would cut a word in two before
+ * the stemmer and the tokenizer see it.
+ */
 function foldCase(text: string): string {
-  return text.replace(/[İI]/g, "i").toLowerCase();
+  return text.normalize("NFC").replace(/[İI]/g, "i").toLowerCase();
 }
 
 /** No diacritics and the dotless ı as plain i. This erases the vowel distinctions Turkish suffix harmony is read from. */
@@ -23,26 +27,34 @@ export function normalizeForKeywords(text: string): string {
 }
 
 /**
- * The form the keyword index stores and searches since Turkish stemming shipped: every word reduced to its stem
- * first ("sözleşmesinde" -> "sözleşme", "kitabı" -> "kitap"), then folded as above ("sozlesme", "kitap"). Stemming
- * must run before foldDiacritics, because its vowel-harmony checks read exactly the letters folding erases
- * (ç ğ ı ö ş ü), and after foldCase, because it expects lowercase. Both sides of the search go through this —
- * the index write and the question — so the stem and the inflected word meet on one token. Non-Turkish text
- * passes through unchanged: a word whose vowels fit no Turkish harmony keeps its ending.
+ * The stem of each letter run of a lowercase token. A stem shorter than the question tokenizer's minimum is one
+ * the question side is forbidden to ask for ("line" stems to "l" through a chance harmony fit), so such a run is
+ * left as written.
+ */
+function stemToken(token: string): string {
+  return token.replace(/[\p{L}]+/gu, (letters) => {
+    const stem = stemTurkish(letters);
+    return stem.length < MIN_TOKEN_LENGTH && letters.length >= MIN_TOKEN_LENGTH ? letters : stem;
+  });
+}
+
+/**
+ * The form the keyword index stores: every word as its stem ("sözleşmesinde" -> "sözleşme", "kitabı" -> "kitap"),
+ * folded as above ("sozlesme", "kitap"), and after it the word as written, folded, when that differs. The stem is
+ * what joins the inflections; the word as written keeps every match an unstemmed index had, above all a question
+ * typed without Turkish letters, whose stem cannot be worked out ("bardagi" must still find "bardağı", stored
+ * stem "bardak"). Stemming runs before foldDiacritics, because its vowel-harmony checks read exactly the letters
+ * folding erases (ç ğ ı ö ş ü), and after foldCase, because it expects lowercase.
  *
  * File names are folded with normalizeForKeywords instead: matching a name is a lookup, not a search — "politika"
  * and "politikalar" are two different files and must not fold into one.
  */
 export function normalizeAndStemForKeywords(text: string): string {
-  const stemmed = foldCase(text).replace(/[\p{L}]+/gu, (token) => {
-    const stem = stemTurkish(token);
-    // A stem shorter than the question tokenizer's minimum is one the question side is forbidden to ask for, so
-    // storing it is dead weight — the word becomes invisible to keyword search in both directions ("line" stems
-    // to "l" through a chance harmony fit). The word as written is stored instead: it matches itself, and its
-    // family loses nothing it ever had.
-    return stem.length < MIN_TOKEN_LENGTH && token.length >= MIN_TOKEN_LENGTH ? token : stem;
+  return foldCase(text).replace(/[\p{L}\p{M}\p{N}]+/gu, (token) => {
+    const stem = foldDiacritics(stemToken(token));
+    const written = foldDiacritics(token);
+    return stem === written ? written : `${stem} ${written}`;
   });
-  return foldDiacritics(stemmed);
 }
 
 /**
@@ -55,6 +67,7 @@ export function normalizeAndStemForKeywords(text: string): string {
  *   - words whose stem is too short to use ("günü" stems to "g", under the minimum length) — the word as typed
  *     still matches itself;
  *   - over-stemmed pairs the reference stemmer does not actually join.
+ * The 32-word limit counts words, not their forms, so a question uses at most 64 terms.
  * The extra terms cost little: an OR term that matches nothing changes nothing, and the word as typed is longer
  * and more specific than its stem, so it matches less, not more. Returns null when no usable word is left.
  * Tokens hold only letters and digits, so quoting them is safe.
@@ -63,15 +76,18 @@ export function buildKeywordQuery(question: string): string | null {
   const tokens = foldCase(question).match(/[\p{L}\p{N}]+/gu) ?? [];
   const seen = new Set<string>();
   const parts: string[] = [];
+  let words = 0;
   const push = (form: string): void => {
     if (form.length < MIN_TOKEN_LENGTH || seen.has(form)) return;
     seen.add(form);
     parts.push(form.length >= PREFIX_MIN_LENGTH ? `"${form}"*` : `"${form}"`);
   };
   for (const token of tokens) {
+    const before = parts.length;
     push(foldDiacritics(token.replace(/[\p{L}]+/gu, (letters) => stemTurkish(letters))));
     push(foldDiacritics(token));
-    if (parts.length >= MAX_QUERY_TOKENS) break;
+    if (parts.length > before) words += 1;
+    if (words >= MAX_QUERY_TOKENS) break;
   }
-  return parts.length > 0 ? parts.slice(0, MAX_QUERY_TOKENS).join(" OR ") : null;
+  return parts.length > 0 ? parts.join(" OR ") : null;
 }

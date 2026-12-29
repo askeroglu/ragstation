@@ -14,6 +14,7 @@ import {
   fuseWithKeywords,
   keywordIndexPath,
   normalizeForKeywords,
+  normalizeAndStemForKeywords,
   type KeywordChunk,
 } from "../src/keywordIndex/index.js";
 
@@ -70,6 +71,19 @@ describe("buildKeywordQuery", () => {
     // token length, so the stem can never be asked for; the word as typed still matches itself.
     assert.equal(buildKeywordQuery("günü"), '"gunu"*');
     assert.equal(buildKeywordQuery("line"), '"line"*');
+  });
+
+  it("counts words, not forms, against the 32-word limit", () => {
+    // Every inflected word takes two terms (stem and as typed); they must not halve the words a question may use.
+    const question = `${Array.from({ length: 20 }, (_, i) => `evlerinde${i}`).join(" ")} kod9912`;
+    assert.ok(buildKeywordQuery(question)!.includes('"kod9912"*'));
+  });
+
+  it("reads a decomposed (NFD) question like the composed one", () => {
+    for (const word of ["sözleşmesinde", "İzinlerinizi", "çalışanların"]) {
+      assert.equal(buildKeywordQuery(word.normalize("NFD")), buildKeywordQuery(word), word);
+      assert.equal(normalizeAndStemForKeywords(word.normalize("NFD")), normalizeAndStemForKeywords(word), word);
+    }
   });
 
   it("keeps at most the first 32 tokens", () => {
@@ -196,6 +210,17 @@ describe("SqliteKeywordIndex", () => {
     // words whose stem is under the minimum length are stored as written, so they still match themselves
     assert.deepEqual(index.search("p", buildKeywordQuery("line")!, 5).map((h) => h.id), ["line"]);
     assert.deepEqual(index.search("p", buildKeywordQuery("günü")!, 5).map((h) => h.id), ["gunu"]);
+    index.close();
+  });
+
+  it("still finds a word as written when the question is typed without Turkish letters", () => {
+    // The stem of the ASCII form cannot be worked out (no vowel harmony to read), so the index must hold the word
+    // as written beside its stem, as it did before stemming.
+    const index = new SqliteKeywordIndex(":memory:");
+    index.addChunks("p", [chunk("reg", "Yönetmeliğin maddesi"), chunk("glass", "Bardağı kaldırdım."), chunk("days", "Günlerimde")]);
+    for (const [question, id] of [["yonetmeligin", "reg"], ["bardagi", "glass"], ["gunlerimde", "days"]] as const) {
+      assert.deepEqual(index.search("p", buildKeywordQuery(question)!, 5).map((h) => h.id), [id], question);
+    }
     index.close();
   });
 
