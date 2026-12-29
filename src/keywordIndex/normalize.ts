@@ -3,6 +3,24 @@ import { stemTurkish } from "./stemming.js";
 const MAX_QUERY_TOKENS = 32;
 const MIN_TOKEN_LENGTH = 2;
 const PREFIX_MIN_LENGTH = 3;
+/** How many words' stems are remembered; the cache starts over when it is full. */
+export const STEM_CACHE_LIMIT = 50_000;
+
+/**
+ * Index writes are synchronous on the server's main thread, and the stemmer is slow beside the folding (about
+ * 300 ms for one write slice of a build without this cache). Text repeats its words, so most are looked up.
+ */
+export const stemCache = new Map<string, string>();
+
+function cachedStem(word: string): string {
+  let stem = stemCache.get(word);
+  if (stem === undefined) {
+    stem = stemTurkish(word);
+    if (stemCache.size >= STEM_CACHE_LIMIT) stemCache.clear();
+    stemCache.set(word, stem);
+  }
+  return stem;
+}
 
 /**
  * Lower case with Turkish dotted and dotless i both as plain i first, so the Unicode default mapping is safe.
@@ -33,7 +51,7 @@ export function normalizeForKeywords(text: string): string {
  */
 function stemToken(token: string): string {
   return token.replace(/[\p{L}]+/gu, (letters) => {
-    const stem = stemTurkish(letters);
+    const stem = cachedStem(letters);
     return stem.length < MIN_TOKEN_LENGTH && letters.length >= MIN_TOKEN_LENGTH ? letters : stem;
   });
 }
@@ -84,7 +102,7 @@ export function buildKeywordQuery(question: string): string | null {
   };
   for (const token of tokens) {
     const before = parts.length;
-    push(foldDiacritics(token.replace(/[\p{L}]+/gu, (letters) => stemTurkish(letters))));
+    push(foldDiacritics(token.replace(/[\p{L}]+/gu, (letters) => cachedStem(letters))));
     push(foldDiacritics(token));
     if (parts.length > before) words += 1;
     if (words >= MAX_QUERY_TOKENS) break;

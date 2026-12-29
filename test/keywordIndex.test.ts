@@ -17,6 +17,7 @@ import {
   normalizeAndStemForKeywords,
   type KeywordChunk,
 } from "../src/keywordIndex/index.js";
+import { STEM_CACHE_LIMIT, stemCache } from "../src/keywordIndex/normalize.js";
 
 function chunk(id: string, text: string, overrides: Partial<KeywordChunk> = {}): KeywordChunk {
   return { id, sourcePath: "a.txt", title: "", text, ...overrides };
@@ -40,6 +41,16 @@ describe("normalizeForKeywords", () => {
       ["üniversite", "universite"],
     ];
     for (const [input, expected] of cases) assert.equal(normalizeForKeywords(input), expected, input);
+  });
+});
+
+describe("stem cache", () => {
+  it("stems a repeated word once and stays bounded", () => {
+    stemCache.clear();
+    normalizeAndStemForKeywords("sözleşmesinde sözleşmesinde sözleşmesinde");
+    assert.deepEqual([...stemCache], [["sözleşmesinde", "sözleşme"]]);
+    normalizeAndStemForKeywords(Array.from({ length: STEM_CACHE_LIMIT + 5 }, (_, i) => `w${"abcdefghij"[i % 10]}${i.toString(26).replace(/\d/g, (d) => "klmnopqrst"[Number(d)]!)}`).join(" "));
+    assert.ok(stemCache.size <= STEM_CACHE_LIMIT);
   });
 });
 
