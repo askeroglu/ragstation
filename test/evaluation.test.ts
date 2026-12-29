@@ -223,6 +223,18 @@ describe("the evaluation API", () => {
     });
     assert.equal(badShape.status, 400);
     assert.match((badShape.body as { message?: string }).message ?? "", /no-answer/);
+    // The message is what the audit row keeps, so it names the position and never the question's text.
+    const secret = await call("PUT", `/v1/admin/collections/${collection.id}/evaluation/questions`, {
+      body: { questions: [{ question: "What is Ayse's salary?", expectFile: null, expectContains: "x" }] },
+      headers: tenantHeaders,
+    });
+    assert.equal(secret.status, 400);
+    assert.doesNotMatch(JSON.stringify(secret.body), /salary/);
+    const longFile = await call("PUT", `/v1/admin/collections/${collection.id}/evaluation/questions`, {
+      body: { questions: [{ question: "q", expectFile: "a".repeat(1001), expectContains: null }] },
+      headers: tenantHeaders,
+    });
+    assert.equal(longFile.status, 400, "expectFile is bounded");
     const unknownKey = await call("PUT", `/v1/admin/collections/${collection.id}/evaluation/questions`, {
       body: { questions: [{ question: "q", expectFile: "a.md", expectContains: null, extra: 1 }] },
       headers: tenantHeaders,

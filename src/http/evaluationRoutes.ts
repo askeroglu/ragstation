@@ -22,13 +22,15 @@ import type { RequestContext } from "./requestContext.js";
 export const MAX_EVAL_QUESTIONS = 200;
 export const MAX_EVAL_QUESTION_LENGTH = 1000;
 export const MAX_EVAL_PHRASE_LENGTH = 500;
+/** A file name, or a folder-relative path of a folder collection. */
+export const MAX_EVAL_FILE_LENGTH = 1000;
 /** Finished runs are kept so they can be compared; the oldest ones beyond this count are shed. */
 export const MAX_EVAL_RUNS_KEPT = 50;
 
 const questionInputSchema = z.strictObject({
   question: z.string().trim().min(1).max(MAX_EVAL_QUESTION_LENGTH),
   /** The document the answer is expected in (as GET .../files names it); null: a no-answer question. */
-  expectFile: z.string().trim().min(1).nullable(),
+  expectFile: z.string().trim().min(1).max(MAX_EVAL_FILE_LENGTH).nullable(),
   /** A passage of it the answer must contain; null: being in the right file is enough. Must be null for no-answer questions. */
   expectContains: z.string().trim().min(1).max(MAX_EVAL_PHRASE_LENGTH).nullable(),
 });
@@ -118,10 +120,12 @@ export function registerEvaluationRoutes(
       const input = parse(replaceQuestionsSchema, req.body, "Invalid evaluation questions");
       const collection = await requireCollection(res, req.params.collectionId as string);
       // The shape rule of the types: a no-answer question has no passage to expect (there is nothing to hit).
-      for (const question of input.questions) {
+      // The message names the question by its position: it goes into the audit row, and a question's text is
+      // personal data the audit log only keeps with the setting auditQuestionText.
+      for (const [index, question] of input.questions.entries()) {
         if (question.expectFile === null && question.expectContains !== null) {
           throw new HttpError(400, "INVALID_REQUEST_BODY",
-            `A question without an expected file cannot expect a passage ("${question.question.slice(0, 60)}"): expectContains must be null for a no-answer question.`);
+            `A question without an expected file cannot expect a passage (questions[${index}]): expectContains must be null for a no-answer question.`);
         }
       }
       // The questions the set is replaced with: their order is the array order, ids are new (a run snapshot keeps
