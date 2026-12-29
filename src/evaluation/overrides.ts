@@ -1,11 +1,10 @@
+import { MAX_RETRIEVAL_K } from "../config.js";
 import { KEYWORD_WEIGHT_MAX, KEYWORD_WEIGHT_MIN } from "../keywordIndex/index.js";
 import { MMR_LAMBDA_MAX, MMR_LAMBDA_MIN } from "../mmr.js";
-import { MAX_RERANK_CANDIDATES, MIN_RERANK_CANDIDATES } from "../reranking/models.js";
+import { builtinRerankModelIds, MAX_RERANK_CANDIDATES, MIN_RERANK_CANDIDATES } from "../reranking/models.js";
 import type { RagCollection } from "../collections/types.js";
 import type { EvalOverrides } from "./types.js";
 
-/** k is bounded as the collection's own retrievalK is. */
-export const EVAL_MAX_RETRIEVAL_K = 20;
 
 /**
  * Validates the overrides of an evaluation run against the same ranges a collection's settings carry. Returns
@@ -50,12 +49,12 @@ export function validateEvalOverrides(raw: unknown): { overrides: EvalOverrides;
     num("rerankCandidates", MIN_RERANK_CANDIDATES, MAX_RERANK_CANDIDATES, true),
     num("rerankMinScore", 0, 1),
     num("mmrLambda", MMR_LAMBDA_MIN, MMR_LAMBDA_MAX),
-    num("retrievalK", 1, EVAL_MAX_RETRIEVAL_K, true, false),
+    num("retrievalK", 1, MAX_RETRIEVAL_K, true, false),
     num("retrievalDistanceThreshold", 0, Number.MAX_SAFE_INTEGER, false, false),
   ]) if (check) return { overrides: null, error: check };
   if (input.rerankModel !== undefined) {
-    if (input.rerankModel !== null && (typeof input.rerankModel !== "string" || input.rerankModel.length === 0 || input.rerankModel.length > 200)) {
-      return { overrides: null, error: "rerankModel must be a model id or null (reranker off)" };
+    if (input.rerankModel !== null && (typeof input.rerankModel !== "string" || !builtinRerankModelIds().includes(input.rerankModel))) {
+      return { overrides: null, error: `rerankModel must be one of: ${builtinRerankModelIds().join(", ")}, or null (reranker off)` };
     }
     out.rerankModel = input.rerankModel as string | null;
   }

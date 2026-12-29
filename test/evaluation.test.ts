@@ -413,6 +413,29 @@ describe("the evaluation API", () => {
     assert.doesNotMatch(run?.error ?? "", /SQLITE|registry/);
   });
 
+  for (const [step, answer] of [
+    ["reranker", { rerank: { model: "m", applied: false, reason: "model_loading", candidates: 1 } }],
+    ["keyword search", { keyword: { applied: false, reason: "keyword_index_missing", matches: 0, weight: 0.5 } }],
+    ["MMR", { mmr: { applied: false, lambda: 0.5, candidates: 1, selected: 0, reason: "failed" } }],
+  ] as const) {
+    it(`a run whose ${step} could not run fails instead of measuring plain vector search`, async () => {
+      const { registry: reg } = await start();
+      const collection = await seedReadyCollection(reg);
+      await call("PUT", `/v1/admin/collections/${collection.id}/evaluation/questions`, {
+        body: { questions: [QUESTIONS[0]] },
+        headers: tenantHeaders,
+      });
+      retrieveAnswer = () => ({ sources: [], ...answer }) as never;
+      const started = await call("POST", `/v1/admin/collections/${collection.id}/evaluation/runs`, { body: { overrides: {} }, headers: tenantHeaders });
+      assert.equal(started.body.run.overrides, null, "nothing overridden is null");
+      await Promise.all(runsEnded);
+      const run = (await reg.getEvalRun(tenantA, collection.id, started.body.run.id))!;
+      assert.equal(run.status, "failed");
+      assert.match(run.error ?? "", new RegExp(step === "MMR" ? "MMR" : step));
+      assert.equal(run.summary, null);
+    });
+  }
+
   it("runs list newest first; a finished run deletes, a running one does not; unknown ids 404", async () => {
     const { registry: reg } = await start();
     const collection = await seedReadyCollection(reg);
@@ -474,6 +497,7 @@ describe("the evaluation API", () => {
     // Invalid overrides are a 400 before anything starts.
     const bad = await call("POST", `/v1/admin/collections/${collection.id}/evaluation/runs`, {
       body: { overrides: { retrievalK: 99 } },
+      // (no such run is started: the answer is the 400 alone)
       headers: tenantHeaders,
     });
     assert.equal(bad.status, 400);

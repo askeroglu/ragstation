@@ -114,6 +114,22 @@ describe("summarizeResults", () => {
   });
 });
 
+describe("what the threshold left out", () => {
+  const noAnswer = { id: "q", question: "q", expectFile: null, expectContains: null };
+
+  it("gives the best distance when nothing came back", () => {
+    const result = measureQuestion(noAnswer, [], 1, 5, 1.4);
+    assert.equal(result.bestDistance, 1.4);
+    assert.equal(result.correctlyRejected, true);
+  });
+
+  it("never turns a passed-on passage into a rejection", () => {
+    const result = measureQuestion(noAnswer, [{ sourcePath: "a.md", content: "x", distance: 0.5 }], 1, 5, 1.4);
+    assert.equal(result.bestDistance, 0.5);
+    assert.equal(result.correctlyRejected, false);
+  });
+});
+
 describe("validateEvalOverrides", () => {
   it("accepts absent and empty overrides", () => {
     assert.deepEqual(validateEvalOverrides(undefined), { overrides: {}, error: null });
@@ -124,7 +140,9 @@ describe("validateEvalOverrides", () => {
   it("rejects unknown keys and out-of-range values with a reason", () => {
     assert.equal(validateEvalOverrides({ embedModel: "x" }).error, "unknown override: embedModel");
     assert.match(validateEvalOverrides({ retrievalK: 0 }).error ?? "", /retrievalK must be between/);
-    assert.match(validateEvalOverrides({ retrievalK: 21 }).error ?? "", /retrievalK must be between/);
+    assert.match(validateEvalOverrides({ retrievalK: 51 }).error ?? "", /retrievalK must be between/);
+    assert.equal(validateEvalOverrides({ retrievalK: 50 }).error, null, "as high as a collection's own retrievalK");
+    assert.match(validateEvalOverrides({ rerankModel: "no/such-model" }).error ?? "", /rerankModel must be one of/);
     assert.match(validateEvalOverrides({ retrievalK: 2.5 }).error ?? "", /integer/);
     assert.match(validateEvalOverrides({ mmrLambda: 2 }).error ?? "", /mmrLambda must be between/);
     assert.match(validateEvalOverrides({ rerankCandidates: 3 }).error ?? "", /rerankCandidates must be between/);

@@ -150,7 +150,8 @@ export function registerEvaluationRoutes(
       if (input.overrides !== undefined) {
         const validation = validateEvalOverrides(input.overrides);
         if (validation.error) throw new HttpError(400, "INVALID_REQUEST_BODY", validation.error);
-        overrides = validation.overrides;
+        // Nothing overridden is the same as no overrides: the run row and the answer say null.
+        overrides = Object.keys(validation.overrides!).length > 0 ? validation.overrides : null;
       }
       const collection = await requireCollection(res, req.params.collectionId as string);
       const run = await startEvalRun(deps, { collection, context: context(res), overrides });

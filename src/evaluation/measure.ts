@@ -23,17 +23,24 @@ export function isHit(passage: { sourcePath: string; content: string }, question
   return textContains(passage.content, question.expectContains);
 }
 
-/** Measures one question's passages into the per-question result. */
+/**
+ * Measures one question's passages into the per-question result. The passages are what the search returned, so
+ * those beyond the distance threshold are not among them: `nearestLeftOutDistance` is the closest one it left
+ * out, and keeps the best distance known when nothing (or nothing closer) came back.
+ */
 export function measureQuestion(
   question: EvalQuestion,
   passages: Array<{ sourcePath: string; content: string; distance: number }>,
   distanceThreshold: number,
   searchMs: number,
+  nearestLeftOutDistance?: number,
 ): EvalQuestionResult {
   const flags = passages.map((p) => ({ sourcePath: p.sourcePath, distance: p.distance, hit: isHit(p, question) }));
   const firstHit = flags.find((p) => p.hit);
   const firstHitRank = firstHit ? flags.indexOf(firstHit) + 1 : null;
-  const bestDistance = passages.length > 0 ? Math.min(...passages.map((p) => p.distance)) : null;
+  const distances = passages.map((p) => p.distance);
+  if (nearestLeftOutDistance !== undefined) distances.push(nearestLeftOutDistance);
+  const bestDistance = distances.length > 0 ? Math.min(...distances) : null;
   const hitWithin = flags.some((p) => p.hit && p.distance <= distanceThreshold);
   return {
     id: question.id,
@@ -43,7 +50,7 @@ export function measureQuestion(
     firstHitRank,
     bestDistance,
     hitWithinThreshold: hitWithin,
-    correctlyRejected: question.expectFile === null ? bestDistance === null || bestDistance > distanceThreshold : null,
+    correctlyRejected: question.expectFile === null ? passages.every((p) => p.distance > distanceThreshold) : null,
     passages: flags.map(({ sourcePath, distance, hit }) => ({ sourcePath, distance, hit })),
     searchMs,
   };

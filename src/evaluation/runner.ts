@@ -6,7 +6,7 @@ import { resolveEmbeddingTarget } from "../embeddings/services.js";
 import { HttpError } from "../http/errors.js";
 import type { RequestContext } from "../http/requestContext.js";
 import type { KeywordIndex } from "../keywordIndex/store.js";
-import { RagQueryError, retrieveSources } from "../rag.js";
+import { RagQueryError, retrieveSources, type RetrievalResult } from "../rag.js";
 import type { VectorStoreAdapter } from "../vectorStores/types.js";
 import { measureQuestion, summarizeResults } from "./measure.js";
 import { effectiveSearchSettings } from "./overrides.js";
@@ -33,7 +33,7 @@ export type EvalRunnerDeps = {
   keywordIndex?: KeywordIndex;
   vectorStoreAdapter?: VectorStoreAdapter;
   /** The search itself (tests inject a fake — it may leave out timings); defaults to retrieveSources. */
-  retrieve?: (question: string, options: Parameters<typeof retrieveSources>[1]) => Promise<import("../rag.js").RetrievalResult>;
+  retrieve?: (question: string, options: Parameters<typeof retrieveSources>[1]) => Promise<RetrievalResult>;
   /** Serializes runs: tests inject direct execution. */
   enqueue?: (work: () => Promise<void>) => void;
 };
@@ -102,6 +102,23 @@ export async function startEvalRun(
 /** A reason a run stopped that may be shown to the client (other errors can carry paths or SQL). */
 class EvalRunFailure extends Error {}
 
+/**
+ * A live search whose reranker, keyword search or MMR could not run answers in plain vector order. A run must not:
+ * its numbers would stand for settings that were never measured.
+ */
+function assertRequestedStepsRan(search: RetrievalResult): void {
+  if (search.rerank && !search.rerank.applied) {
+    throw new EvalRunFailure(`The reranker did not run (${search.rerank.reason}). Start the run again once it is ready, or set the override rerankModel to null.`);
+  }
+  // no_terms: the question has no word to search for, which a live search of it has not either.
+  if (search.keyword && !search.keyword.applied && search.keyword.reason !== "no_terms") {
+    throw new EvalRunFailure(`The keyword search did not run (${search.keyword.reason}). Re-index the collection, or set the override hybridSearch to false.`);
+  }
+  if (search.mmr && !search.mmr.applied) {
+    throw new EvalRunFailure("MMR could not be applied. Start the run again, or set the override mmr to false.");
+  }
+}
+
 /** The run could not start, with the reason a client can act on (mapped to a 409 by the route). */
 export class EvalRunRefusedError extends Error {
   constructor(
@@ -159,13 +176,14 @@ async function executeEvalRun(
         context,
         collectionVerified: true,
       });
+      assertRequestedStepsRan(search);
       const passages = search.sources.flatMap((source) =>
         source.sourcePath === undefined || source.distanceScore === undefined
           ? []
           : [{ sourcePath: source.sourcePath, content: source.content, distance: source.distanceScore }],
       );
       const elapsed = (search as { timings?: { totalMs?: number } }).timings?.totalMs ?? Date.now() - startedAt;
-      results.push(measureQuestion(question, passages, settings.retrievalDistanceThreshold, Math.round(elapsed)));
+      results.push(measureQuestion(question, passages, settings.retrievalDistanceThreshold, Math.round(elapsed), search.nearestLeftOutDistance));
       await deps.registry.updateEvalRunProgress({ id: run.id, progressDone: results.length });
     }
     await deps.registry.finishEvalRun({ id: run.id, status: "done", summary: summarizeResults(results), results });
