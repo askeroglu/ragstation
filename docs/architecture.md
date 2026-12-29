@@ -172,9 +172,9 @@ Purpose:
 Output:
 
 - `collections[]`
-- For each item `id`, `displayName`, `description`, `status`, `activeVersion`, `chunkCount`, `updatedAt`
+- For each item `id`, `displayName`, `description`, `status`, `indexedFileCount`, `chunkCount`, `activeVersion`, `updatedAt`, `indexState` ([src/http/ragRouter.ts](../src/http/ragRouter.ts), `mapToPublicCollectionDTO`)
 - For each item `readyUrl`, `queryUrl`, `retrieveUrl`
-- If there is no active index yet, `activeVersion` and `chunkCount` are `null`; the fields are not dropped from the response shape.
+- If there is no active index yet, `activeVersion` and `chunkCount` are `null` (so is `indexedFileCount`); the fields are not dropped from the response shape.
 
 This endpoint does not return `capabilities.query` or `capabilities.retrieve`. The list is only a registry-level discovery contract; the real query/retrieve availability must be read from the `capabilities` field of the `GET /v1/rag/collections/:collectionId/ready` response.
 
@@ -193,6 +193,7 @@ Input:
 Output:
 
 - `name`
+- `version`
 - `status`
 - `message`
 - `endpoints`
@@ -220,6 +221,7 @@ Output:
 
 - `status`
 - `alive`
+- `version`
 - `port`
 - `uptimeSec`
 - `timestamp`
@@ -263,17 +265,18 @@ Output:
   - `blockerCodes`
   - `warningCodes`
   - `recommendedActions`
+  - `blockers` / `warnings` (each reduced to `code`, `message`, `recommendedAction`)
   - `dependencies.registry.ok`
-  - `dependencies.vectorStore.ok` / `dependencies.vectorStore.type` (the kind of database in use, from the adapter)
+  - `dependencies.vectorStore.ok` / `dependencies.vectorStore.type` (the kind of database in use, from the adapter); `dependencies.previousVectorStore` while a store switch is under way
   - `dependencies.chat.ok` / `dependencies.chat.configured`
-  - `config.chatModel` (`null` if there is no chat LLM), `config.chatServiceId`, `config.chatSource` (`tenant` or `none`)
+  - `config.chatModel` (`null` if there is no chat LLM), `config.chatServiceId`, `config.chatSource` (`tenant` or `none`), `config.port`, `config.vectorStoreUrl`
   - `diagnostics`
-- When `details=true` is given, the detailed payload is opened and these fields also appear:
+  - `operations`, `operationalAlerts`
+- When `details=true` is given, the detailed payload is sent instead. It has no `config` and no `diagnostics` (the `config` values are at the top level: `port`, `chatModel`, `chatServiceId`, `chatSource`, `vectorStoreUrl`), its `blockers` and `warnings` are complete, and it adds:
   - `checks`
-  - `blockers`
-  - `warnings`
   - `capabilities.retrieve`, `capabilities.query` (with an `enabled` field), `capabilities.index`
-  - `dependencies` (`dependencies.chat`: `configured`, `baseUrl`, `model`, `reachable`, `authOk`, `modelListed`, `ok`, `latencyMs`, `httpStatus?`, `availableModels?`, `error?`; the API key is never returned)
+  - `vectorStoreLatencyMs`
+  - `dependencies` in full (`dependencies.vectorStore.url`, `dependencies.previousVectorStore`, `dependencies.chat`: `configured`, `baseUrl`, `model`, `reachable`, `authOk`, `modelListed`, `ok`, `latencyMs`, `httpStatus?`, `availableModels?`, `error?`; the API key is never returned)
 
 What it mainly checks:
 
@@ -294,6 +297,7 @@ Readiness semantics:
 HTTP status semantics:
 
 - The default `/ready` call always returns `200` and reports the real state in the `ready`, `retrieveReady`, `queryReady`, `indexReady` fields of the JSON.
+- When the public API is set to need an access key (the `requireAccessKey` setting, on by default; admin panel → Settings → Apps & websites), a call without an admin session gets a body of only `status`, `ready` and a `message` pointing at the panel ([src/app.ts](../src/app.ts), the `/ready` handler): the tenant part of the report (the chat model, the service ids, the addresses) is not answered to an anonymous caller. It is still `200`, and `strict=true` still turns a not-ready state into `503`.
 - When `strict=true` is given and the system is not ready, it returns `503`.
 
 Note: The old architecture checked a default collection. After multi-collection, this general `/ready` route measures *independently of any collection* only the system dependencies (the vector store, the registry, the chat LLM). For the health of a specific collection, `GET /v1/rag/collections/:collectionId/ready` is used.
@@ -306,13 +310,15 @@ Purpose:
 
 Output:
 
+- `id`
 - `activeJob`
 - `activeVersion`
 - `vectorStoreReadable`
 - `vectorStoreChunkCount`
 - `modelAvailability.embeddingProvider` / `modelAvailability.embeddingModel` (the pair with which the active index was built; reads use this)
 - `modelAvailability.embeddingModelAvailable`
-- `modelAvailability.desiredEmbeddingProvider` / `modelAvailability.desiredEmbeddingModel` (only if the saved pair differs from the active pair; takes effect after a reindex)
+- `modelAvailability.embeddingServiceId` (an `openai-compatible` collection: the service the active index was built with)
+- `modelAvailability.desiredEmbeddingProvider` / `modelAvailability.desiredEmbeddingModel` (only if the saved pair differs from the active pair; takes effect after a reindex), `modelAvailability.desiredEmbeddingServiceId`
 - `modelAvailability.chatModel` / `chatServiceId` (the tenant's chat LLM: the tenant's choice; `null` if there is no choice)
 - `modelAvailability.chatModelAvailable` (the result of the chat provider check)
 - `status`
@@ -320,6 +326,9 @@ Output:
 - `capabilities.query`
 - `capabilities.retrieve`
 - `capabilities.reindex`
+- `blockers`, `warnings`, `recommendedActions` (the check codes this section names below, each an issue of `code`, `message`, `recommendedAction?`)
+
+A request with an access key gets only `id`, `status`, `activeVersion` and `capabilities` ([src/http/ragRouter.ts](../src/http/ragRouter.ts)).
 
 Before a query, this endpoint tells the user whether the collection is indexed or is in the "indexing" status. If the active physical collection is readable, `capabilities.query=true` and `capabilities.retrieve=true` can stay even when the collection status is `indexing`; so during a rebuild, queries keep being served from the old active version. But if the active embedding provider/model pair that the collection uses for reading is not usable (the built-in model is not in the catalog, the `openai-compatible` service is not configured/unreachable/the key is rejected, or the model is not in the list), this shows in the `modelAvailability` field, the matching `EMBEDDING_*` code goes into `blockers`, and the `query`/`retrieve` capability flags drop. `EMBEDDING_MODEL_NOT_DOWNLOADED` and `EMBEDDING_MODEL_UNVERIFIED` show only in `warnings` and do not drop the capabilities. The chat model does not belong to the collection; the tenant's optional chat LLM affects only `capabilities.query` (`capabilities.query = retrieve && chat configured && provider ok`). `CHAT_NOT_CONFIGURED` and `CHAT_MODEL_UNVERIFIED` show in `warnings`, and `CHAT_PROVIDER_UNREACHABLE` / `CHAT_PROVIDER_AUTH_FAILED` / `CHAT_MODEL_MISSING` show in `blockers`; these do not affect retrieve.
 
@@ -352,6 +361,8 @@ Successful output:
 - `thresholdLeftOut: number` (passages the distance threshold removed; 0 = none)
 - `nearestLeftOutDistance?: number` (only when `thresholdLeftOut` > 0)
 - `sources: Array<{ documentId?, sourcePath?, sourceType?, chunkIndex?, distanceScore?, content }>`
+- `mmr?` (only when the collection has MMR diversity on), `rerank?` (only when it has a reranker), `keyword?` (only when it has hybrid search), `neighbours?` (only when it has neighbouring passages on), `context?` (only when neighbouring passages were applied: exactly the passages the chat model read) — all from `RetrievalResult`, [src/rag.ts](../src/rag.ts)
+- `files: string[]` (only when the request named documents to search), `embeddingServiceId` (only for an `openai-compatible` collection)
 - `collectionId: string`
 - `collectionDisplayName: string`
 - `activeVersion: string`
@@ -416,6 +427,9 @@ Successful output:
 - `nearestLeftOutDistance?: number` (only when `thresholdLeftOut` > 0)
 - `sourceCount: number`
 - `sources: Array<{ documentId?, sourcePath?, sourceType?, chunkIndex?, distanceScore?, content }>`
+- `mmr?` (only when the collection has MMR diversity on), `rerank?` (only when it has a reranker), `keyword?` (only when it has hybrid search), `neighbours?` (only when it has neighbouring passages on), `context?` (only when neighbouring passages were applied)
+- `timings` (see below)
+- `files: string[]` (only when the request named documents to search), `embeddingServiceId` (only for an `openai-compatible` collection)
 - `collectionId: string`
 - `collectionDisplayName: string`
 - `activeVersion: string`
@@ -437,7 +451,7 @@ This endpoint is not a required part of the product flow; its main job is to mak
 
 #### MCP server
 
-`POST /v1/rag/mcp` lets AI assistants (Claude Code, Cursor, VS Code, ...) search a collection, read the passages around one it found, and list its documents as tools over the Model Context Protocol. It is one more route of the public router, behind the same access layer, request log, body parser and rate limiter as `retrieve`; behaviour and fields: [user_api_endpoints.md](./user_api_endpoints.md#mcp-server-post-v1ragmcp). Why it is built this way:
+`POST /v1/rag/mcp` lets AI assistants (Claude Code, Cursor, VS Code, ...) list the collections a key can read, search one of them, read the passages around one it found, and list that collection's documents — four tools (`ragstation_list_collections`, `ragstation_search`, `ragstation_read_around`, `ragstation_list_documents`, in [src/mcp/toolNames.ts](../src/mcp/toolNames.ts)) — over the Model Context Protocol. It is one more route of the public router, behind the same access layer, request log, body parser and rate limiter as `retrieve`; behaviour and fields: [user_api_endpoints.md](./user_api_endpoints.md#mcp-server-post-v1ragmcp). Why it is built this way:
 
 - **The official SDK, in one file.** [src/mcp/server.ts](../src/mcp/server.ts) is the only file that imports `@modelcontextprotocol/server` (the protocol: both the 2026-07-28 revision and the earlier ones that open with `initialize`, the JSON-RPC errors, the tool schemas). [src/mcp/toolResults.ts](../src/mcp/toolResults.ts) shapes results and errors for a model and has no SDK import, so it is tested on its own; [src/mcp/toolNames.ts](../src/mcp/toolNames.ts) holds the tool names alone, so the server registers them and the setup samples in [collectionSnippets.ts](../src/snippets/collectionSnippets.ts) name them from one place; the four tools' input schemas are one exported function of `server.ts` (`mcpToolInputSchemas`), which the `registerTool` calls and the test that compares the connection details' tool lines both read, so an argument added to a tool and left out of the sample fails a test. LangChain has no MCP server class, so the LangChain-first rule does not apply; the search itself is the one of `retrieve` (`searchCollection`, over `retrieveSources`).
 - **Our own Express bridge, not `@modelcontextprotocol/node`.** That package would add Hono and its Node server to turn Express requests into web `Request`s; the bridge in `server.ts` does it in a few lines: the body `express.json` already parsed, the headers without `Authorization` and `Cookie` (the access layer used the key; the SDK sees the caller only through the request context it is handed), and an abort signal that fires when the client goes away.
@@ -458,7 +472,7 @@ By the Multi-Collection concept, the API routes below are used for collection ma
 - `PATCH /v1/admin/collections/:collectionId`: Updates the configuration of an existing collection (embedding provider/model, metrics, etc.). `embeddingProvider` and `embeddingModel` are fields tied to reindex: a change produces `reindex_required` in the index snapshot (`embeddingProvider` is now part of the snapshot). Collections have no chat model; if `chatModel` is sent in the body, `400 INVALID_REQUEST_BODY` is returned.
 - The create and reindex preflight checks only the embedding and never downloads a model or runs an embedding: for `builtin` only a catalog check is done (a model not yet downloaded is not a problem, it is downloaded at the start of indexing); for `openai-compatible`, the existence of the service is checked (if no service is given, the tenant's only service is chosen) and a free `GET {baseUrl}/models` request is made. Error codes: `422 UNAVAILABLE_MODEL` (no model, a model outside the built-in catalog or a model the service does not offer; `details.availableModels`), `422 EMBEDDING_PROVIDER_NOT_CONFIGURED`, `503 EMBEDDING_PROVIDER_UNREACHABLE` (`details.embeddingBaseUrl`). The old `OLLAMA_UNREACHABLE` code has been removed.
 - `GET /v1/admin/config/defaults`: Returns the defaults for the create form (`modelDefaults.embeddingProvider`, `modelDefaults.embeddingModel`; only for new collections) and the new collection settings (`collectionDefaults`); there is no chat block (tenants choose the chat LLM with `/v1/admin/chat-settings`). All server settings go through `GET/PUT /v1/admin/settings` (reading needs only a session, changing needs `manageSettings`); `GET /v1/admin/server-info` returns `generation.note` and `builtinThreads`.
-- `GET /v1/admin/models`: Embedding model suggestions per provider: `{ default, providers: { builtin: { models, cacheDir } }, embeddingServices: [{ id, name, reachable, models }], defaultEmbeddingServiceId, chatServices }`. The built-in models come from a fixed catalog, and the models of each embedding service come from its own `GET /models` list.
+- `GET /v1/admin/models`: Embedding model suggestions per provider: `{ default, providers: { builtin: { models, addedModels, cacheDir } }, embeddingServices: [{ id, name, reachable, authOk, models, error? }], defaultEmbeddingServiceId, chatServices, rerankModels: [{ id, approxDownloadMb, source }] }` ([src/embeddings/index.ts](../src/embeddings/index.ts) `EmbeddingModelCatalog`, plus the `rerankModels` the router adds). `addedModels` are those of the built-in `models` an admin added under Retrieval models, the rest come with RAGStation; `rerankModels` are the rerankers a collection can choose, each marked `catalog` or `added`. The built-in models come from a fixed catalog, and the models of each embedding service come from its own `GET /models` list.
 - `POST /v1/admin/collections/:collectionId/reindex`: Triggers the `Index Job` that will run asynchronously in the background for that collection and write data to a new physical table (`rag_tenant_..._version`) without interrupting the old data. The job builds with the collection's saved embedding pair (`targetEmbeddingProvider` / `targetEmbeddingModel`); a successful swap records this pair as `activeEmbeddingProvider` / `activeEmbeddingModel`.
 - `GET /v1/admin/jobs/:jobId`: Returns the state of the given job.
 
@@ -756,7 +770,7 @@ Implementation in the repo:
 - **Removed settings** (`REMOVED_ENV`): `RAG_CONFIG_PATH`, `RAG_PUBLIC_BASE_URL`, `RAG_REQUIRE_ACCESS_KEY`, `RAG_QUEUE_TIMEOUT_MS`, `RAG_MAX_CONCURRENT_INDEX_JOBS`, `RAG_RATE_LIMIT_PER_MINUTE`, `RAG_EMBEDDING_PROVIDER`, `RAG_EMBEDDING_MODEL`, `RAG_EMBEDDING_BASE_URL`, `RAG_EMBEDDING_API_KEY`, `RAG_EMBEDDING_MAX_PARALLEL_REQUESTS`, `RAG_CHAT_BASE_URL`, `RAG_CHAT_MODEL`, `RAG_CHAT_API_KEY`, `RAG_CHAT_MAX_PARALLEL_REQUESTS`, `RAG_ADMIN_SESSION_SECRET`. If one of these is defined (or `config/rag.config.yaml` still exists), the server and `npm run index` (`assertNoRemovedSettings`) stop with a list that tells where each setting moved to; it is not silently ignored. The `.local/*.secret` files are no longer read.
 - **Panel settings** are in the `server_settings` table in the registry; the definitions, labels, ranges and groups are in [src/settings.ts](../src/settings.ts) (`SETTING_DEFINITIONS`), and the defaults are in `SETTING_DEFAULTS`. `GET /v1/admin/settings` (everyone with a session reads) and `PUT /v1/admin/settings` (`{ values: { key: value | null } }`, `manageSettings` = admin, action token; `null` = go back to the default) are used. The values are validated as a whole (`chunkOverlap < chunkSize`), all or none are saved, they are applied at once to the shared runtime config with `applySettings` (no restart needed; waiting index jobs start when the limit is raised) and `settings_update` (`details.changedSettings`) is written to the audit log. If a stored value is no longer valid, it goes back to its default and a line is written to the log. Groups: Apps & websites (`publicBaseUrl`, `requireAccessKey` - **on by default**, `maxSearchFiles` 20), Load (`queueTimeoutMs` 30000, `maxConcurrentIndexJobs` 2, `rateLimitPerMinute` 60 / `0` = off, `stepTimeoutMs` 180000), Uploads (`maxUploadFileSizeMb` 50), New collections (`chunkSize` 500, `chunkOverlap` 200, `retrievalK` 5, `retrievalDistanceThreshold` 1.2, `distanceMetric` `l2`, `hybridSearch` **on**, `neighbourPassages` **on**), Answers (`temperature`, `maxTokens`, `maxContextTokens`; empty = the provider default), Housekeeping (`retiredIndexRetentionMinutes` 60, minimum 5; `logRetentionDays`, empty = keep all; it also deletes the audit log; `folderScanIntervalMinutes` 5, `0` = never; `checkForUpdates` **on**), Audit log (`auditQuestionText`, `auditClientDetails`; both off by default, personal data).
 - The config schema is validated with `zod`; if there is a wrong machine setting, the backend does not start.
-- `RAG_SAMPLE_COLLECTION` (default `true`, a machine setting): if the registry has never had a collection, at the first start a "Sample documents" collection is created, the files in `data/sample` (`/app/samples` in the image) are copied into its folder as if they had been uploaded, and it is indexed ([src/samples/sampleCollection.ts](../src/samples/sampleCollection.ts)). Because deleted collections stay in the archive, this happens only once. It is the collection a new user tries RAGStation on, so **every optional per-collection feature is switched on in it**, named in the code and not left to the server's defaults for new collections: `ocr` with `ocrLanguages` `["eng"]` (the language of every bundled sample), `hybridSearch`, `neighbourPassages`, MMR diversity (`mmr`) and the built-in reranker (`rerankModel`, `rerankCandidates`). None of them needs a manual step: the embedding model and the OCR language data are downloaded during the index job, and a search that comes before the rerank model is downloaded keeps the vector order and reports the reranker as skipped ([src/reranking/builtinReranker.ts](../src/reranking/builtinReranker.ts)). The files of `data/sample` cover every format in `FILE_FORMATS`; the two only OCR reads are `scanned-field-note-ocr.pdf` (a page that is one image, with no text layer) and `photo-whiteboard-ocr.png`, generated by [scripts/make-sample-documents.ts](../scripts/make-sample-documents.ts) and read for real by [test/integration/ocr.real.test.ts](../test/integration/ocr.real.test.ts). Other collections keep the defaults: OCR is off for them.
+- `RAG_SAMPLE_COLLECTION` (default `true`, a machine setting): if the registry has never had a collection, at the first start a "Sample documents" collection is created, the files in `data/sample` (`/app/samples` in the image) are copied into its folder as if they had been uploaded, and it is indexed ([src/samples/sampleCollection.ts](../src/samples/sampleCollection.ts)). Because deleted collections stay in the archive, this happens only once. It is the collection a new user tries RAGStation on, so **every optional per-collection feature is switched on in it**, named in the code and not left to the server's defaults for new collections: `ocr` with `ocrLanguages` `["eng"]` (the language of every bundled sample), `hybridSearch`, `neighbourPassages`, MMR diversity (`mmr`) and the built-in reranker (`rerankModel`, `rerankCandidates`). None of them needs a manual step: the embedding model and the OCR language data are downloaded during the index job, and a search that comes before the rerank model is downloaded keeps the vector order and reports the reranker as skipped ([src/reranking/builtinReranker.ts](../src/reranking/builtinReranker.ts)). The files of `data/sample` cover every format in `FILE_FORMATS` (the JPEG and `.htm` endings through their PNG and `.html` twins); the two only OCR reads are `scanned-field-note-ocr.pdf` (a page that is one image, with no text layer) and `photo-whiteboard-ocr.png`, generated by [scripts/make-sample-documents.ts](../scripts/make-sample-documents.ts) and read for real by [test/integration/ocr.real.test.ts](../test/integration/ocr.real.test.ts). Other collections keep the defaults: OCR is off for them.
 - Embedding services: `openai-compatible` collections choose a connection that belongs to the tenant (`embedding_services`: name, base URL, API key) (`embeddingServiceId`). Connections are added only in the admin panel ("Embedding services") or with `/v1/admin/embedding-services`, and need no restart; the keys are kept in plain text in the registry and are never returned by the API. There is no "server" service that comes from `.env`; the list shows only a read-only `builtin` entry for visibility (models + collection count) and the saved services. A new collection that names no service uses the built-in model; an `openai-compatible` collection that names no service gets the tenant's only service (`400` if there are several, `422 EMBEDDING_PROVIDER_NOT_CONFIGURED` if there is none). A deleted service never falls back to another service ([src/embeddings/services.ts](../src/embeddings/services.ts)).
 - Document source: the documents of each collection are in its own folder (`data/collections/<id>`). The folder is worked out from the id (`collectionFolder`), is not stored in the registry and cannot be given by a client; documents are uploaded, listed and deleted with the admin API (`/v1/admin/collections/:id/files`, [src/documents/collectionFiles.ts](../src/documents/collectionFiles.ts)). The first "folder collection" (`sourcePath`) that read another folder on the server was removed: it let a tenant index and read through search any readable folder on the server (including another tenant's) and it was impractical in Docker. Folder sources bring the feature back with the boundary kept (see "Folder sources" in 5.5). The setting `maxUploadFileSizeMb` (default 50) is the per-file upload limit. An uploaded document becomes searchable with re-indexing; the chunks of a deleted document are deleted at once from the active physical collection (by `metadata.sourcePath`), so a delete needs no re-indexing.
 
@@ -798,7 +812,7 @@ When a client calls `POST /v1/rag/collections/:collectionId/query`, this chain o
 15. The chunks are joined in the prompt (if the `maxContextTokens` setting is filled, as many as fit this budget).
 16. The question + system prompt are given to the tenant's chat LLM through `ChatOpenAICompletions`; if the chat service's `maxParallelRequests` limit is exceeded, the request waits in RAGStation's queue.
 17. The model answer is received and an empty answer / the no-answer signal is validated by the backend.
-18. If successful, the JSON answer `{ answer, distanceScoreThreshold, thresholdLeftOut, nearestLeftOutDistance?, sources, context?, neighbours?, collectionId, collectionDisplayName, activeVersion, chatModel, chatServiceId, embeddingProvider, embeddingModel, timings }` is returned; if not, a typed error is produced (chat API errors `CHAT_PROVIDER_UNREACHABLE` / `CHAT_PROVIDER_ERROR`).
+18. If successful, the JSON answer `{ answer, distanceScoreThreshold, thresholdLeftOut, nearestLeftOutDistance?, sources, context?, neighbours?, mmr?, rerank?, keyword?, files?, embeddingServiceId?, collectionId, collectionDisplayName, activeVersion, chatModel, chatServiceId, embeddingProvider, embeddingModel, timings }` is returned; if not, a typed error is produced (chat API errors `CHAT_PROVIDER_UNREACHABLE` / `CHAT_PROVIDER_ERROR`).
 
 In this flow the job of the backend is to set up a context contract between retrieval and the LLM.
 
@@ -1034,7 +1048,7 @@ In a Vanilla RAG backend at least this visibility is useful:
 - retrieval latency
 - generation latency
 
-In the repo, retrieval/generation latency is visible in two places: the structured operational logs always carry `latencyMs` and the related details; the query/retrieve responses always return the `timings` field (the queue, embedding, search and generation times).
+In the repo, retrieval/generation latency is visible in two places: the query/retrieve responses always return the `timings` field (the queue, embedding, search and generation times); the structured operational logs carry `latencyMs` where the operation was measured — the field is optional on the event ([src/observability/logger.ts](../src/observability/logger.ts), `OperationalLogEvent.latencyMs?: number`), the request log and the index/cleanup/MCP steps set it, and an event that reports a start or a skip without a clock (`folder_scan` `started`, for one) leaves it out, stored as `null` (`latency_ms`).
 
 ### 11.4 There is a readiness layer, but it does not guarantee the real RAG flow one to one
 
