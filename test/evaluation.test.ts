@@ -155,14 +155,18 @@ describe("the evaluation API", () => {
     retrieveCalls = [];
   });
 
+  /** The runs started since the last start(), so a test can wait for them to end. */
+  let runsEnded: Promise<void>[] = [];
+
   async function start(options: { adminAuth?: boolean } = {}) {
+    runsEnded = [];
     registry = createSqliteCollectionRegistry({ dbPath: ":memory:" });
     if (options.adminAuth) await seedAdminUsers(registry, USERS);
     const runtimeConfig: ResolvedConfig = { ...config, chat: { ...config.chat } };
     const adminAuth = options.adminAuth ? createAdminAuthService({ users: registry }) : openTestAdminAuth();
     // Runs execute in line: the test awaits them by polling the run row.
     const enqueue = (work: () => Promise<void>) => {
-      void work().catch(() => {});
+      runsEnded.push(work().catch(() => {}));
     };
     const app = createApp({
       runtimeConfig,
@@ -358,6 +362,55 @@ describe("the evaluation API", () => {
     await waitFor(async () => (await call("GET", `${url}/${first.body.run.id}`, { headers: tenantHeaders })).body.run.status === "done",
       "first run finishes", 30_000, 50);
     assert.equal((await call("POST", url, { headers: tenantHeaders })).status, 201, "a finished run frees the collection");
+  });
+
+  /** Starts a run of two questions; `during` happens inside the first search. */
+  async function runWhile(during: (reg: SqliteRegistry, collection: RagCollection) => Promise<unknown>) {
+    const { registry: reg } = await start();
+    const collection = await seedReadyCollection(reg);
+    await call("PUT", `/v1/admin/collections/${collection.id}/evaluation/questions`, {
+      body: { questions: QUESTIONS },
+      headers: tenantHeaders,
+    });
+    retrieveAnswer = () => (retrieveCalls.length === 1
+      ? during(reg, collection).then(() => ({ sources: [] }))
+      : { sources: [] }) as never;
+    const started = await call("POST", `/v1/admin/collections/${collection.id}/evaluation/runs`, { headers: tenantHeaders });
+    assert.equal(started.status, 201);
+    await Promise.all(runsEnded);
+    return { reg, collection, runId: started.body.run.id as string };
+  }
+
+  it("a run stops when its collection is deleted", async () => {
+    await runWhile((reg, collection) => reg.deleteCollection(tenantA, collection.id));
+    assert.equal(retrieveCalls.length, 1, "the second question is not searched");
+  });
+
+  it("a run stops when it is interrupted (shutdown), and stays interrupted", async () => {
+    const { reg, collection, runId } = await runWhile((reg) => reg.interruptRunningEvalRuns());
+    assert.equal(retrieveCalls.length, 1);
+    assert.equal((await reg.getEvalRun(tenantA, collection.id, runId))?.status, "interrupted");
+    // Also when the search in flight ends the run: it cannot turn an interrupted run into a finished one.
+    await reg.finishEvalRun({ id: runId, status: "failed", error: "model closed" });
+    assert.equal((await reg.getEvalRun(tenantA, collection.id, runId))?.status, "interrupted");
+  });
+
+  it("a run fails when the collection's index is swapped while it goes", async () => {
+    const { reg, collection, runId } = await runWhile((reg, collection) =>
+      reg.updateCollection(tenantA, collection.id, { activePhysicalCollection: "phys_docs_v2" }));
+    assert.equal(retrieveCalls.length, 1);
+    const run = await reg.getEvalRun(tenantA, collection.id, runId);
+    assert.equal(run?.status, "failed");
+    assert.match(run?.error ?? "", /re-indexed/);
+  });
+
+  it("an internal error's text never reaches the client", async () => {
+    const { reg, collection, runId } = await runWhile(async () => {
+      throw new Error("SQLITE_ERROR at C:/srv/data/registry.sqlite");
+    });
+    const run = await reg.getEvalRun(tenantA, collection.id, runId);
+    assert.equal(run?.status, "failed");
+    assert.doesNotMatch(run?.error ?? "", /SQLITE|registry/);
   });
 
   it("runs list newest first; a finished run deletes, a running one does not; unknown ids 404", async () => {

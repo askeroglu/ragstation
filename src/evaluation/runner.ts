@@ -3,9 +3,10 @@ import type { ResolvedConfig } from "../config.js";
 import type { CollectionRegistry, RagCollection } from "../collections/types.js";
 import { activeEmbeddingTarget } from "../embeddings/index.js";
 import { resolveEmbeddingTarget } from "../embeddings/services.js";
+import { HttpError } from "../http/errors.js";
 import type { RequestContext } from "../http/requestContext.js";
 import type { KeywordIndex } from "../keywordIndex/store.js";
-import { retrieveSources } from "../rag.js";
+import { RagQueryError, retrieveSources } from "../rag.js";
 import type { VectorStoreAdapter } from "../vectorStores/types.js";
 import { measureQuestion, summarizeResults } from "./measure.js";
 import { effectiveSearchSettings } from "./overrides.js";
@@ -16,7 +17,10 @@ import type { EvalOverrides, EvalQuestionResult, EvalRun } from "./types.js";
  * embedding scheduler with live traffic, and a run of many questions takes minutes), like the retrieval-model
  * tests. A run is a row in the registry from the moment it is created, so a client polls it; the process dying
  * mid-run leaves the row running, which the startup sweep (interruptRunningEvalRuns) marks interrupted — a run
- * is never half-finished silently.
+ * is never half-finished silently. The row is also how a run is stopped: before each question the runner reads
+ * it, and goes no further when it is gone (the collection was deleted) or no longer running (the server is
+ * shutting down). A re-index that swaps the collection's index fails the run: its numbers would mix two indexes,
+ * and the old one is deleted after its retention.
  *
  * Every question searches through the real retrieval path (retrieveSources, the same function `/retrieve`
  * uses) against the collection's active index, with the run's settings laid over the collection's own — so what
@@ -95,6 +99,9 @@ export async function startEvalRun(
   return run;
 }
 
+/** A reason a run stopped that may be shown to the client (other errors can carry paths or SQL). */
+class EvalRunFailure extends Error {}
+
 /** The run could not start, with the reason a client can act on (mapped to a 409 by the route). */
 export class EvalRunRefusedError extends Error {
   constructor(
@@ -111,20 +118,31 @@ async function executeEvalRun(
   run: EvalRun,
 ): Promise<void> {
   const { collection, context } = input;
+  const stillWanted = async () => (await deps.registry.getEvalRun(context, collection.id, run.id))?.status === "running";
+  const readCollection = () => deps.registry.getVisibleCollection(context, collection.id);
   try {
+    if (!(await stillWanted())) return;
+    // The index measured is the one active when the run's turn comes (it may have waited behind other runs); the
+    // search settings are the ones of the moment the run was started.
+    const indexed = await readCollection();
+    if (!indexed?.activePhysicalCollection) throw new EvalRunFailure("The collection has no active index any more.");
     const embedding = await resolveEmbeddingTarget({
       registry: deps.registry,
       runtimeConfig: deps.runtimeConfig,
       context,
-      target: activeEmbeddingTarget(collection),
+      target: activeEmbeddingTarget(indexed),
     });
     const settings = effectiveSearchSettings(collection, input.overrides ?? {});
     const results: EvalQuestionResult[] = [];
     for (const question of run.questions) {
+      if (!(await stillWanted())) return;
+      if ((await readCollection())?.activePhysicalCollection !== indexed.activePhysicalCollection) {
+        throw new EvalRunFailure("The collection was re-indexed while the run was going. Start the run again.");
+      }
       const startedAt = Date.now();
       const search = await (deps.retrieve ?? retrieveSources)(question.question, {
         collectionId: collection.id,
-        collectionName: collection.activePhysicalCollection!,
+        collectionName: indexed.activePhysicalCollection,
         k: settings.retrievalK,
         runtimeConfig: deps.runtimeConfig,
         embeddingProvider: embedding.provider,
@@ -152,7 +170,9 @@ async function executeEvalRun(
     }
     await deps.registry.finishEvalRun({ id: run.id, status: "done", summary: summarizeResults(results), results });
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+    const message = error instanceof EvalRunFailure || error instanceof RagQueryError || error instanceof HttpError
+      ? error.message
+      : "The run failed with an internal error; the server log has the details.";
     console.error(`[evaluation] run ${run.id} failed:`, error);
     await deps.registry.finishEvalRun({ id: run.id, status: "failed", error: message }).catch((finishError) => {
       console.error(`[evaluation] run ${run.id}: recording the failure failed too:`, finishError);

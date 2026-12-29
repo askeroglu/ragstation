@@ -1163,8 +1163,10 @@ class SqliteCollectionRegistry implements CollectionRegistry, AdminUserStore, Se
     results?: EvalQuestionResult[];
     error?: string;
   }): Promise<void> {
+    // Only a running run is finished: one the shutdown marked interrupted stays that.
     this.db.prepare(
-      `UPDATE collection_eval_runs SET status = ?, summary_json = ?, results_json = ?, error = ?, finished_at = ? WHERE id = ?`,
+      `UPDATE collection_eval_runs SET status = ?, summary_json = ?, results_json = ?, error = ?, finished_at = ?
+       WHERE id = ? AND status = 'running'`,
     ).run(
       input.status,
       input.summary === undefined ? null : JSON.stringify(input.summary),
