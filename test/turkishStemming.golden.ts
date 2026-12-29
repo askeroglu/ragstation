@@ -1,3 +1,5 @@
+// The word and stem pairs are a sample of the Snowball project's Turkish vocabulary (snowballstem/snowball-data),
+// under the Snowball licence reproduced in src/keywordIndex/stemming.ts.
 // A diverse sample of the Snowball project turkish vocabulary (snowballstem.org, BSD-licensed): every pair is
 // one this implementation stems exactly as the reference does — verified against all 96,325 reference pairs in
 // development, pinned here in a spread of suffix types (plurals, possessives, cases, hardening, apostrophes).

@@ -1,9 +1,18 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import { stemTurkish } from "../src/keywordIndex/stemming.js";
 import { GOLDEN_PAIRS } from "./turkishStemming.golden.js";
 
 describe("stemTurkish", () => {
+  it("carries the Snowball licence notice its BSD licence asks for", () => {
+    // Source and compiled output (tsc keeps comments) must both carry the notice, conditions and disclaimer.
+    const source = readFileSync(new URL("../src/keywordIndex/stemming.ts", import.meta.url), "utf8");
+    for (const part of ["Copyright (c) 2001, Dr Martin Porter", "Redistributions in binary form must reproduce", "THIS SOFTWARE IS PROVIDED"]) {
+      assert.ok(source.includes(part), part);
+    }
+  });
+
   it("stems the golden sample exactly as the Snowball reference does", () => {
     // The full reference vocabulary (96,325 pairs) was verified in development: 99.30% exact, every deviation a
     // foreign word the unconditional reference postlude rewrites without stripping anything (see stemming.ts).
