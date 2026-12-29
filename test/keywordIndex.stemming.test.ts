@@ -15,7 +15,7 @@ describe("stemTurkish", () => {
 
   it("stems the golden sample exactly as the Snowball reference does", () => {
     // The full reference vocabulary (96,325 pairs) was verified in development: 99.30% exact, every deviation a
-    // foreign word the unconditional reference postlude rewrites without stripping anything (see stemming.ts).
+    // word the unconditional reference postlude rewrites without stripping anything (see stemming.ts).
     // This sample pins the reference behaviour in the repo, spread across the suffix types.
     for (const [word, expected] of GOLDEN_PAIRS) assert.equal(stemTurkish(word), expected, word);
   });
@@ -35,11 +35,11 @@ describe("stemTurkish", () => {
     assert.equal(stemTurkish("kedi"), "kedi");
   });
 
-  it("leaves foreign words it stripped nothing from unchanged (the one deliberate deviation)", () => {
+  it("leaves words it stripped nothing from unchanged (the one deliberate deviation)", () => {
     // The reference postlude is unconditional and would append a vowel or harden the last consonant of these
-    // without having stripped anything — safe for Turkish, corrosive in a multilingual index: "passwords" and
+    // without having stripped anything, which harms a multilingual index: "passwords" and
     // "password" would no longer share a prefix family. Measured on the reference vocabulary: 675 of
-    // 96,325 words change this way, every one of them foreign.
+    // 96,325 words change this way, most of them foreign.
     for (const word of ["password", "added", "according", "accelerated", "abdulhamid"]) {
       assert.equal(stemTurkish(word), word, word);
     }

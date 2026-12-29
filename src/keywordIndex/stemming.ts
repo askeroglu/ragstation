@@ -7,9 +7,9 @@
  * vocabulary (96,325 words with their stems); the repository keeps a sample of it (test/turkishStemming.golden.ts).
  * The Snowball licence is at the end of this comment.
  * One deliberate deviation: the postlude (the vowel appended to stems left ending in d or g, the hardening of a
- * final b/c/d/ğ) runs only when a suffix was actually stripped. In the reference it is unconditional, which is
- * safe for Turkish (no native stem ends in those consonants) but rewrites foreign words it never touched —
- * measured on the reference vocabulary: 675 of 96,325 words, every one of them foreign. See sliceDel().
+ * final b/c/d/ğ) runs only when a suffix was actually stripped. In the reference it is unconditional, which
+ * rewrites words it stripped nothing from — 675 of the 96,325 words of the reference vocabulary, most of them
+ * foreign ("password" becomes "passwordu"), some Turkish ("altındağ"). See sliceDel().
  *
  * Why a port and not a dependency: there is no maintained Turkish stemmer on npm, and the algorithm is
  * self-contained — no lexicon, no service, no model. It strips nominal verb endings and noun inflections (case, possessive, plural) with vowel-harmony
@@ -98,18 +98,9 @@ const a22 = ["miş", "muş", "müş", "mış"].map(among);
 const a23 = ["b", "c", "d", "ğ"].map((s, i) => ({ s, substringI: -1, result: i + 1 }));
 const as23 = ["p", "ç", "t", "k"];
 
-// Backtracking control flow of the Snowball runtime: a routine throws one of these sentinels to abandon the
-// alternative being tried; the nearest handler for that sentinel restores the cursor and tries the next one.
-// They never leave the stemmer. (Snowball compiles its `try`/`or` structures to exactly this shape.)
-const LAB0 = Symbol("lab0");
-const LAB1 = Symbol("lab1");
-const LAB2 = Symbol("lab2");
-const LAB3 = Symbol("lab3");
-const LAB4 = Symbol("lab4");
-
-function caught(error: unknown, lab: symbol): boolean {
-  return error === lab;
-}
+// Backtracking control flow of the Snowball runtime (its `try`/`or` structures): each alternative is a labelled
+// block, and `break labN` abandons it; what follows the block restores the cursor and tries the next one. The
+// generated reference throws exceptions for this, which costs too much for a stemmer that runs on every word.
 
 class TurkishStemmer {
   private current = "";
@@ -235,10 +226,10 @@ class TurkishStemmer {
     this.sliceFrom("");
     // Something was actually taken off the word: only then may the postlude repair the ending. This is the one
     // deliberate deviation from the reference algorithm, and it is measured, not guessed: in the reference
-    // vocabulary the postlude changes 675 of 96,325 words when nothing was stripped, and every one of
-    // them is a foreign word ("accelerated", "according") — native Turkish stems do not end in b/c/d/ğ, which is
-    // why the unconditional postlude is safe in a Turkish-only stemmer but corrosive in a multilingual index,
-    // where it appends vowels to English words ("password" -> "passwordu") and splits their plural families.
+    // vocabulary the postlude changes 675 of 96,325 words when nothing was stripped, most of them foreign
+    // ("accelerated", "according"). In a multilingual index that would append vowels to English words
+    // ("password" -> "passwordu") and split their plural families. The price is a Turkish word that ends in ğ:
+    // "dağ" stays, while "dağı" becomes "dak". A question with "dağ" still finds "dağı", by prefix on the word as written.
     this.stripped = true;
   }
 
@@ -250,47 +241,47 @@ class TurkishStemmer {
     if (!this.goOutGroupingB(vowel)) return false;
     while (true) {
       const v2 = this.limit - this.cursor;
-      try {
-        if (this.cursor <= this.limitBackward || this.current[this.cursor - 1] !== "a") throw LAB0;
+      lab0: {
+        if (this.cursor <= this.limitBackward || this.current[this.cursor - 1] !== "a") break lab0;
         this.cursor -= 1;
-        if (!this.goOutGroupingB(vowel1)) throw LAB0;
+        if (!this.goOutGroupingB(vowel1)) break lab0;
         break;
-      } catch (e) { if (!caught(e, LAB0)) throw e; }
+      }
       this.cursor = this.limit - v2;
-      try {
-        if (this.cursor <= this.limitBackward || this.current[this.cursor - 1] !== "e") throw LAB0;
+      lab0: {
+        if (this.cursor <= this.limitBackward || this.current[this.cursor - 1] !== "e") break lab0;
         this.cursor -= 1;
-        if (!this.goOutGroupingB(vowel2)) throw LAB0;
+        if (!this.goOutGroupingB(vowel2)) break lab0;
         break;
-      } catch (e) { if (!caught(e, LAB0)) throw e; }
+      }
       this.cursor = this.limit - v2;
-      try {
-        if (this.cursor <= this.limitBackward || this.current[this.cursor - 1] !== "ı") throw LAB0;
+      lab0: {
+        if (this.cursor <= this.limitBackward || this.current[this.cursor - 1] !== "ı") break lab0;
         this.cursor -= 1;
-        if (!this.goOutGroupingB(vowel3)) throw LAB0;
+        if (!this.goOutGroupingB(vowel3)) break lab0;
         break;
-      } catch (e) { if (!caught(e, LAB0)) throw e; }
+      }
       this.cursor = this.limit - v2;
-      try {
-        if (this.cursor <= this.limitBackward || this.current[this.cursor - 1] !== "i") throw LAB0;
+      lab0: {
+        if (this.cursor <= this.limitBackward || this.current[this.cursor - 1] !== "i") break lab0;
         this.cursor -= 1;
-        if (!this.goOutGroupingB(vowel4)) throw LAB0;
+        if (!this.goOutGroupingB(vowel4)) break lab0;
         break;
-      } catch (e) { if (!caught(e, LAB0)) throw e; }
+      }
       this.cursor = this.limit - v2;
-      try {
-        if (this.cursor <= this.limitBackward || this.current[this.cursor - 1] !== "o") throw LAB0;
+      lab0: {
+        if (this.cursor <= this.limitBackward || this.current[this.cursor - 1] !== "o") break lab0;
         this.cursor -= 1;
-        if (!this.goOutGroupingB(vowel5)) throw LAB0;
+        if (!this.goOutGroupingB(vowel5)) break lab0;
         break;
-      } catch (e) { if (!caught(e, LAB0)) throw e; }
+      }
       this.cursor = this.limit - v2;
-      try {
-        if (this.cursor <= this.limitBackward || this.current[this.cursor - 1] !== "u") throw LAB0;
+      lab0: {
+        if (this.cursor <= this.limitBackward || this.current[this.cursor - 1] !== "u") break lab0;
         this.cursor -= 1;
-        if (!this.goOutGroupingB(vowel5)) throw LAB0;
+        if (!this.goOutGroupingB(vowel5)) break lab0;
         break;
-      } catch (e) { if (!caught(e, LAB0)) throw e; }
+      }
       this.cursor = this.limit - v2;
       if (this.cursor <= this.limitBackward || this.current[this.cursor - 1] !== "ü") return false;
       this.cursor -= 1;
@@ -304,20 +295,20 @@ class TurkishStemmer {
   private rMarkSuffixWithOptionalNConsonant(): boolean {
     while (true) {
       const v1 = this.limit - this.cursor;
-      try {
-        if (this.cursor <= this.limitBackward || this.current[this.cursor - 1] !== "n") throw LAB0;
+      lab0: {
+        if (this.cursor <= this.limitBackward || this.current[this.cursor - 1] !== "n") break lab0;
         this.cursor -= 1;
         const v2 = this.limit - this.cursor;
-        if (!this.inGroupingB(vowel)) throw LAB0;
+        if (!this.inGroupingB(vowel)) break lab0;
         this.cursor = this.limit - v2;
         break;
-      } catch (e) { if (!caught(e, LAB0)) throw e; }
+      }
       this.cursor = this.limit - v1;
-      try {
-        if (this.cursor <= this.limitBackward || this.current[this.cursor - 1] !== "n") throw LAB0;
+      lab0: {
+        if (this.cursor <= this.limitBackward || this.current[this.cursor - 1] !== "n") break lab0;
         this.cursor -= 1;
         return false;
-      } catch (e) { if (!caught(e, LAB0)) throw e; }
+      }
       const v3 = this.limit - this.cursor;
       if (this.cursor <= this.limitBackward) return false;
       this.cursor -= 1;
@@ -331,20 +322,20 @@ class TurkishStemmer {
   private rMarkSuffixWithOptionalYConsonant(): boolean {
     while (true) {
       const v1 = this.limit - this.cursor;
-      try {
-        if (this.cursor <= this.limitBackward || this.current[this.cursor - 1] !== "y") throw LAB0;
+      lab0: {
+        if (this.cursor <= this.limitBackward || this.current[this.cursor - 1] !== "y") break lab0;
         this.cursor -= 1;
         const v2 = this.limit - this.cursor;
-        if (!this.inGroupingB(vowel)) throw LAB0;
+        if (!this.inGroupingB(vowel)) break lab0;
         this.cursor = this.limit - v2;
         break;
-      } catch (e) { if (!caught(e, LAB0)) throw e; }
+      }
       this.cursor = this.limit - v1;
-      try {
-        if (this.cursor <= this.limitBackward || this.current[this.cursor - 1] !== "y") throw LAB0;
+      lab0: {
+        if (this.cursor <= this.limitBackward || this.current[this.cursor - 1] !== "y") break lab0;
         this.cursor -= 1;
         return false;
-      } catch (e) { if (!caught(e, LAB0)) throw e; }
+      }
       const v3 = this.limit - this.cursor;
       if (this.cursor <= this.limitBackward) return false;
       this.cursor -= 1;
@@ -359,18 +350,18 @@ class TurkishStemmer {
     if (this.findAmongB(a0) === 0) return false;
     while (true) {
       const v1 = this.limit - this.cursor;
-      try {
-        if (!this.inGroupingB(U)) throw LAB0;
+      lab0: {
+        if (!this.inGroupingB(U)) break lab0;
         const v2 = this.limit - this.cursor;
-        if (!this.outGroupingB(vowel)) throw LAB0;
+        if (!this.outGroupingB(vowel)) break lab0;
         this.cursor = this.limit - v2;
         break;
-      } catch (e) { if (!caught(e, LAB0)) throw e; }
+      }
       this.cursor = this.limit - v1;
-      try {
-        if (!this.inGroupingB(U)) throw LAB0;
+      lab0: {
+        if (!this.inGroupingB(U)) break lab0;
         return false;
-      } catch (e) { if (!caught(e, LAB0)) throw e; }
+      }
       const v3 = this.limit - this.cursor;
       if (this.cursor <= this.limitBackward) return false;
       this.cursor -= 1;
@@ -386,20 +377,20 @@ class TurkishStemmer {
     if (!this.inGroupingB(U)) return false;
     while (true) {
       const v1 = this.limit - this.cursor;
-      try {
-        if (this.cursor <= this.limitBackward || this.current[this.cursor - 1] !== "s") throw LAB0;
+      lab0: {
+        if (this.cursor <= this.limitBackward || this.current[this.cursor - 1] !== "s") break lab0;
         this.cursor -= 1;
         const v2 = this.limit - this.cursor;
-        if (!this.inGroupingB(vowel)) throw LAB0;
+        if (!this.inGroupingB(vowel)) break lab0;
         this.cursor = this.limit - v2;
         break;
-      } catch (e) { if (!caught(e, LAB0)) throw e; }
+      }
       this.cursor = this.limit - v1;
-      try {
-        if (this.cursor <= this.limitBackward || this.current[this.cursor - 1] !== "s") throw LAB0;
+      lab0: {
+        if (this.cursor <= this.limitBackward || this.current[this.cursor - 1] !== "s") break lab0;
         this.cursor -= 1;
         return false;
-      } catch (e) { if (!caught(e, LAB0)) throw e; }
+      }
       const v3 = this.limit - this.cursor;
       if (this.cursor <= this.limitBackward) return false;
       this.cursor -= 1;
@@ -512,142 +503,142 @@ class TurkishStemmer {
     if (!this.eqSB("ki")) return false;
     while (true) {
       const v1 = this.limit - this.cursor;
-      try {
-        if (!this.rMarkDA()) throw LAB0;
+      lab0: {
+        if (!this.rMarkDA()) break lab0;
         this.bra = this.cursor;
         this.sliceDel();
         const v2 = this.limit - this.cursor;
-        try {
+        lab1: {
           this.ket = this.cursor;
           while (true) {
             const v3 = this.limit - this.cursor;
-            try {
-              if (!this.rMarkLAr()) throw LAB2;
+            lab2: {
+              if (!this.rMarkLAr()) break lab2;
               this.bra = this.cursor;
               this.sliceDel();
               const v4 = this.limit - this.cursor;
-              try {
+              lab3: {
                 if (!this.rStemSuffixChainBeforeKi()) {
                   this.cursor = this.limit - v4;
-                  throw LAB3;
+                  break lab3;
                 }
-              } catch (e) { if (!caught(e, LAB3)) throw e; }
+              }
               break;
-            } catch (e) { if (!caught(e, LAB2)) throw e; }
+            }
             this.cursor = this.limit - v3;
             if (!this.rMarkPossessives()) {
               this.cursor = this.limit - v2;
-              throw LAB1;
+              break lab1;
             }
             this.bra = this.cursor;
             this.sliceDel();
             const v5 = this.limit - this.cursor;
-            try {
+            lab2: {
               this.ket = this.cursor;
               if (!this.rMarkLAr()) {
                 this.cursor = this.limit - v5;
-                throw LAB2;
+                break lab2;
               }
               this.bra = this.cursor;
               this.sliceDel();
               if (!this.rStemSuffixChainBeforeKi()) {
                 this.cursor = this.limit - v5;
-                throw LAB2;
+                break lab2;
               }
-            } catch (e) { if (!caught(e, LAB2)) throw e; }
+            }
             break;
           }
-        } catch (e) { if (!caught(e, LAB1)) throw e; }
+        }
         break;
-      } catch (e) { if (!caught(e, LAB0)) throw e; }
+      }
       this.cursor = this.limit - v1;
-      try {
-        if (!this.rMarkNUn()) throw LAB0;
+      lab0: {
+        if (!this.rMarkNUn()) break lab0;
         this.bra = this.cursor;
         this.sliceDel();
         const v6 = this.limit - this.cursor;
-        try {
+        lab1: {
           this.ket = this.cursor;
           while (true) {
             const v7 = this.limit - this.cursor;
-            try {
-              if (!this.rMarkLArI()) throw LAB2;
+            lab2: {
+              if (!this.rMarkLArI()) break lab2;
               this.bra = this.cursor;
               this.sliceDel();
               break;
-            } catch (e) { if (!caught(e, LAB2)) throw e; }
+            }
             this.cursor = this.limit - v7;
-            try {
+            lab2: {
               this.ket = this.cursor;
               while (true) {
                 const v8 = this.limit - this.cursor;
-                try {
-                  if (!this.rMarkPossessives()) throw LAB3;
+                lab3: {
+                  if (!this.rMarkPossessives()) break lab3;
                   break;
-                } catch (e) { if (!caught(e, LAB3)) throw e; }
+                }
                 this.cursor = this.limit - v8;
-                if (!this.rMarkSU()) throw LAB2;
+                if (!this.rMarkSU()) break lab2;
                 break;
               }
               this.bra = this.cursor;
               this.sliceDel();
               const v9 = this.limit - this.cursor;
-              try {
+              lab3: {
                 this.ket = this.cursor;
                 if (!this.rMarkLAr()) {
                   this.cursor = this.limit - v9;
-                  throw LAB3;
+                  break lab3;
                 }
                 this.bra = this.cursor;
                 this.sliceDel();
                 if (!this.rStemSuffixChainBeforeKi()) {
                   this.cursor = this.limit - v9;
-                  throw LAB3;
+                  break lab3;
                 }
-              } catch (e) { if (!caught(e, LAB3)) throw e; }
+              }
               break;
-            } catch (e) { if (!caught(e, LAB2)) throw e; }
+            }
             this.cursor = this.limit - v7;
             if (!this.rStemSuffixChainBeforeKi()) {
               this.cursor = this.limit - v6;
-              throw LAB1;
+              break lab1;
             }
             break;
           }
-        } catch (e) { if (!caught(e, LAB1)) throw e; }
+        }
         break;
-      } catch (e) { if (!caught(e, LAB0)) throw e; }
+      }
       this.cursor = this.limit - v1;
       if (!this.rMarkNdA()) return false;
       while (true) {
         const v10 = this.limit - this.cursor;
-        try {
-          if (!this.rMarkLArI()) throw LAB0;
+        lab0: {
+          if (!this.rMarkLArI()) break lab0;
           this.bra = this.cursor;
           this.sliceDel();
           break;
-        } catch (e) { if (!caught(e, LAB0)) throw e; }
+        }
         this.cursor = this.limit - v10;
-        try {
-          if (!this.rMarkSU()) throw LAB0;
+        lab0: {
+          if (!this.rMarkSU()) break lab0;
           this.bra = this.cursor;
           this.sliceDel();
           const v11 = this.limit - this.cursor;
-          try {
+          lab1: {
             this.ket = this.cursor;
             if (!this.rMarkLAr()) {
               this.cursor = this.limit - v11;
-              throw LAB1;
+              break lab1;
             }
             this.bra = this.cursor;
             this.sliceDel();
             if (!this.rStemSuffixChainBeforeKi()) {
               this.cursor = this.limit - v11;
-              throw LAB1;
+              break lab1;
             }
-          } catch (e) { if (!caught(e, LAB1)) throw e; }
+          }
           break;
-        } catch (e) { if (!caught(e, LAB0)) throw e; }
+        }
         this.cursor = this.limit - v10;
         if (!this.rStemSuffixChainBeforeKi()) return false;
         break;
@@ -692,568 +683,568 @@ class TurkishStemmer {
     // and plural chains, rightmost first. When a bare -lAr is stripped here, noun stemming does not run.
     const v6 = this.limit - this.cursor;
     let continueStemmingNounSuffixes = true;
-    try {
+    lab0: {
       this.ket = this.cursor;
       while (true) {
         const v7 = this.limit - this.cursor;
-        try {
+        lab1: {
           while (true) {
             const v8 = this.limit - this.cursor;
-            try {
-              if (!this.rMarkYmUs()) throw LAB2;
+            lab2: {
+              if (!this.rMarkYmUs()) break lab2;
               break;
-            } catch (e) { if (!caught(e, LAB2)) throw e; }
+            }
             this.cursor = this.limit - v8;
-            try {
-              if (!this.rMarkYDU()) throw LAB2;
+            lab2: {
+              if (!this.rMarkYDU()) break lab2;
               break;
-            } catch (e) { if (!caught(e, LAB2)) throw e; }
+            }
             this.cursor = this.limit - v8;
-            try {
-              if (!this.rMarkYsA()) throw LAB2;
+            lab2: {
+              if (!this.rMarkYsA()) break lab2;
               break;
-            } catch (e) { if (!caught(e, LAB2)) throw e; }
+            }
             this.cursor = this.limit - v8;
-            if (!this.eqSB("ken")) throw LAB1;
-            if (!this.rMarkSuffixWithOptionalYConsonant()) throw LAB1;
+            if (!this.eqSB("ken")) break lab1;
+            if (!this.rMarkSuffixWithOptionalYConsonant()) break lab1;
             break;
           }
           break;
-        } catch (e) { if (!caught(e, LAB1)) throw e; }
+        }
         this.cursor = this.limit - v7;
-        try {
-          if (this.findAmongB(a19) === 0) throw LAB1;
+        lab1: {
+          if (this.findAmongB(a19) === 0) break lab1;
           while (true) {
             const v9 = this.limit - this.cursor;
-            try {
-              if (!this.rMarkSUnUz()) throw LAB2;
+            lab2: {
+              if (!this.rMarkSUnUz()) break lab2;
               break;
-            } catch (e) { if (!caught(e, LAB2)) throw e; }
+            }
             this.cursor = this.limit - v9;
-            try {
-              if (!this.rMarkLAr()) throw LAB2;
+            lab2: {
+              if (!this.rMarkLAr()) break lab2;
               break;
-            } catch (e) { if (!caught(e, LAB2)) throw e; }
+            }
             this.cursor = this.limit - v9;
-            try {
-              if (!this.rMarkYUm()) throw LAB2;
+            lab2: {
+              if (!this.rMarkYUm()) break lab2;
               break;
-            } catch (e) { if (!caught(e, LAB2)) throw e; }
+            }
             this.cursor = this.limit - v9;
-            try {
-              if (!this.rMarkSUn()) throw LAB2;
+            lab2: {
+              if (!this.rMarkSUn()) break lab2;
               break;
-            } catch (e) { if (!caught(e, LAB2)) throw e; }
+            }
             this.cursor = this.limit - v9;
-            try {
-              if (!this.rMarkYUz()) throw LAB2;
+            lab2: {
+              if (!this.rMarkYUz()) break lab2;
               break;
-            } catch (e) { if (!caught(e, LAB2)) throw e; }
+            }
             this.cursor = this.limit - v9;
             break;
           }
-          if (!this.rMarkYmUs()) throw LAB1;
+          if (!this.rMarkYmUs()) break lab1;
           break;
-        } catch (e) { if (!caught(e, LAB1)) throw e; }
+        }
         this.cursor = this.limit - v7;
-        try {
-          if (!this.rMarkLAr()) throw LAB1;
+        lab1: {
+          if (!this.rMarkLAr()) break lab1;
           this.bra = this.cursor;
           this.sliceDel();
           const v10 = this.limit - this.cursor;
-          try {
+          lab2: {
             this.ket = this.cursor;
             while (true) {
               const v11 = this.limit - this.cursor;
-              try {
-                if (!this.rMarkDUr()) throw LAB3;
+              lab3: {
+                if (!this.rMarkDUr()) break lab3;
                 break;
-              } catch (e) { if (!caught(e, LAB3)) throw e; }
+              }
               this.cursor = this.limit - v11;
-              try {
-                if (!this.rMarkYDU()) throw LAB3;
+              lab3: {
+                if (!this.rMarkYDU()) break lab3;
                 break;
-              } catch (e) { if (!caught(e, LAB3)) throw e; }
+              }
               this.cursor = this.limit - v11;
-              try {
-                if (!this.rMarkYsA()) throw LAB3;
+              lab3: {
+                if (!this.rMarkYsA()) break lab3;
                 break;
-              } catch (e) { if (!caught(e, LAB3)) throw e; }
+              }
               this.cursor = this.limit - v11;
               if (!this.rMarkYmUs()) {
                 this.cursor = this.limit - v10;
-                throw LAB2;
+                break lab2;
               }
               break;
             }
-          } catch (e) { if (!caught(e, LAB2)) throw e; }
+          }
           continueStemmingNounSuffixes = false;
           break;
-        } catch (e) { if (!caught(e, LAB1)) throw e; }
+        }
         this.cursor = this.limit - v7;
-        try {
-          if (!this.rCheckVowelHarmony()) throw LAB1;
-          if (this.findAmongB(a17) === 0) throw LAB1;
+        lab1: {
+          if (!this.rCheckVowelHarmony()) break lab1;
+          if (this.findAmongB(a17) === 0) break lab1;
           while (true) {
             const v12 = this.limit - this.cursor;
-            try {
-              if (!this.rMarkYDU()) throw LAB2;
+            lab2: {
+              if (!this.rMarkYDU()) break lab2;
               break;
-            } catch (e) { if (!caught(e, LAB2)) throw e; }
+            }
             this.cursor = this.limit - v12;
-            if (!this.rMarkYsA()) throw LAB1;
+            if (!this.rMarkYsA()) break lab1;
             break;
           }
           break;
-        } catch (e) { if (!caught(e, LAB1)) throw e; }
+        }
         this.cursor = this.limit - v7;
-        try {
+        lab1: {
           while (true) {
             const v13 = this.limit - this.cursor;
-            try {
-              if (!this.rMarkSUnUz()) throw LAB2;
+            lab2: {
+              if (!this.rMarkSUnUz()) break lab2;
               break;
-            } catch (e) { if (!caught(e, LAB2)) throw e; }
+            }
             this.cursor = this.limit - v13;
-            try {
-              if (!this.rMarkYUz()) throw LAB2;
+            lab2: {
+              if (!this.rMarkYUz()) break lab2;
               break;
-            } catch (e) { if (!caught(e, LAB2)) throw e; }
+            }
             this.cursor = this.limit - v13;
-            try {
-              if (!this.rMarkSUn()) throw LAB2;
+            lab2: {
+              if (!this.rMarkSUn()) break lab2;
               break;
-            } catch (e) { if (!caught(e, LAB2)) throw e; }
+            }
             this.cursor = this.limit - v13;
-            if (!this.rMarkYUm()) throw LAB1;
+            if (!this.rMarkYUm()) break lab1;
             break;
           }
           this.bra = this.cursor;
           this.sliceDel();
           const v14 = this.limit - this.cursor;
-          try {
+          lab2: {
             this.ket = this.cursor;
             if (!this.rMarkYmUs()) {
               this.cursor = this.limit - v14;
-              throw LAB2;
+              break lab2;
             }
-          } catch (e) { if (!caught(e, LAB2)) throw e; }
+          }
           break;
-        } catch (e) { if (!caught(e, LAB1)) throw e; }
+        }
         this.cursor = this.limit - v7;
-        if (!this.rMarkDUr()) throw LAB0;
+        if (!this.rMarkDUr()) break lab0;
         this.bra = this.cursor;
         this.sliceDel();
         const v15 = this.limit - this.cursor;
-        try {
+        lab1: {
           this.ket = this.cursor;
           while (true) {
             const v16 = this.limit - this.cursor;
-            try {
-              if (!this.rMarkSUnUz()) throw LAB2;
+            lab2: {
+              if (!this.rMarkSUnUz()) break lab2;
               break;
-            } catch (e) { if (!caught(e, LAB2)) throw e; }
+            }
             this.cursor = this.limit - v16;
-            try {
-              if (!this.rMarkLAr()) throw LAB2;
+            lab2: {
+              if (!this.rMarkLAr()) break lab2;
               break;
-            } catch (e) { if (!caught(e, LAB2)) throw e; }
+            }
             this.cursor = this.limit - v16;
-            try {
-              if (!this.rMarkYUm()) throw LAB2;
+            lab2: {
+              if (!this.rMarkYUm()) break lab2;
               break;
-            } catch (e) { if (!caught(e, LAB2)) throw e; }
+            }
             this.cursor = this.limit - v16;
-            try {
-              if (!this.rMarkSUn()) throw LAB2;
+            lab2: {
+              if (!this.rMarkSUn()) break lab2;
               break;
-            } catch (e) { if (!caught(e, LAB2)) throw e; }
+            }
             this.cursor = this.limit - v16;
-            try {
-              if (!this.rMarkYUz()) throw LAB2;
+            lab2: {
+              if (!this.rMarkYUz()) break lab2;
               break;
-            } catch (e) { if (!caught(e, LAB2)) throw e; }
+            }
             this.cursor = this.limit - v16;
             break;
           }
           if (!this.rMarkYmUs()) {
             this.cursor = this.limit - v15;
-            throw LAB1;
+            break lab1;
           }
-        } catch (e) { if (!caught(e, LAB1)) throw e; }
+        }
         break;
       }
       this.bra = this.cursor;
       this.sliceDel();
       this.stripped = true;
-    } catch (e) { if (!caught(e, LAB0)) throw e; }
+    }
     this.cursor = this.limit - v6;
     if (!continueStemmingNounSuffixes) return;
 
     // Noun suffixes: plural, possessive and case endings in their legal chains, including the -ki forms.
     const v17 = this.limit - this.cursor;
-    try {
+    lab0: {
       while (true) {
         const v18 = this.limit - this.cursor;
-        try {
+        lab1: {
           this.ket = this.cursor;
-          if (!this.rMarkLAr()) throw LAB1;
+          if (!this.rMarkLAr()) break lab1;
           this.bra = this.cursor;
           this.sliceDel();
           const v19 = this.limit - this.cursor;
-          try {
+          lab2: {
             if (!this.rStemSuffixChainBeforeKi()) {
               this.cursor = this.limit - v19;
-              throw LAB2;
+              break lab2;
             }
-          } catch (e) { if (!caught(e, LAB2)) throw e; }
+          }
           break;
-        } catch (e) { if (!caught(e, LAB1)) throw e; }
+        }
         this.cursor = this.limit - v18;
-        try {
+        lab1: {
           this.ket = this.cursor;
-          if (!this.rCheckVowelHarmony()) throw LAB1;
-          if (this.findAmongB(a11) === 0) throw LAB1;
-          if (!this.rMarkSuffixWithOptionalNConsonant()) throw LAB1;
+          if (!this.rCheckVowelHarmony()) break lab1;
+          if (this.findAmongB(a11) === 0) break lab1;
+          if (!this.rMarkSuffixWithOptionalNConsonant()) break lab1;
           this.bra = this.cursor;
           this.sliceDel();
           const v20 = this.limit - this.cursor;
-          try {
+          lab2: {
             while (true) {
               const v21 = this.limit - this.cursor;
-              try {
+              lab3: {
                 this.ket = this.cursor;
-                if (!this.rMarkLArI()) throw LAB3;
+                if (!this.rMarkLArI()) break lab3;
                 this.bra = this.cursor;
                 this.sliceDel();
                 break;
-              } catch (e) { if (!caught(e, LAB3)) throw e; }
+              }
               this.cursor = this.limit - v21;
-              try {
+              lab3: {
                 this.ket = this.cursor;
                 while (true) {
                   const v22 = this.limit - this.cursor;
-                  try {
-                    if (!this.rMarkPossessives()) throw LAB4;
+                  lab4: {
+                    if (!this.rMarkPossessives()) break lab4;
                     break;
-                  } catch (e) { if (!caught(e, LAB4)) throw e; }
+                  }
                   this.cursor = this.limit - v22;
-                  if (!this.rMarkSU()) throw LAB3;
+                  if (!this.rMarkSU()) break lab3;
                   break;
                 }
                 this.bra = this.cursor;
                 this.sliceDel();
                 const v23 = this.limit - this.cursor;
-                try {
+                lab4: {
                   this.ket = this.cursor;
                   if (!this.rMarkLAr()) {
                     this.cursor = this.limit - v23;
-                    throw LAB4;
+                    break lab4;
                   }
                   this.bra = this.cursor;
                   this.sliceDel();
                   if (!this.rStemSuffixChainBeforeKi()) {
                     this.cursor = this.limit - v23;
-                    throw LAB4;
+                    break lab4;
                   }
-                } catch (e) { if (!caught(e, LAB4)) throw e; }
+                }
                 break;
-              } catch (e) { if (!caught(e, LAB3)) throw e; }
+              }
               this.cursor = this.limit - v21;
               this.ket = this.cursor;
               if (!this.rMarkLAr()) {
                 this.cursor = this.limit - v20;
-                throw LAB2;
+                break lab2;
               }
               this.bra = this.cursor;
               this.sliceDel();
               if (!this.rStemSuffixChainBeforeKi()) {
                 this.cursor = this.limit - v20;
-                throw LAB2;
+                break lab2;
               }
               break;
             }
-          } catch (e) { if (!caught(e, LAB2)) throw e; }
+          }
           break;
-        } catch (e) { if (!caught(e, LAB1)) throw e; }
+        }
         this.cursor = this.limit - v18;
-        try {
+        lab1: {
           this.ket = this.cursor;
           while (true) {
             const v24 = this.limit - this.cursor;
-            try {
-              if (!this.rMarkNdA()) throw LAB2;
+            lab2: {
+              if (!this.rMarkNdA()) break lab2;
               break;
-            } catch (e) { if (!caught(e, LAB2)) throw e; }
+            }
             this.cursor = this.limit - v24;
-            if (!this.rCheckVowelHarmony()) throw LAB1;
-            if (this.findAmongB(a5) === 0) throw LAB1;
+            if (!this.rCheckVowelHarmony()) break lab1;
+            if (this.findAmongB(a5) === 0) break lab1;
             break;
           }
           while (true) {
             const v25 = this.limit - this.cursor;
-            try {
-              if (!this.rMarkLArI()) throw LAB2;
+            lab2: {
+              if (!this.rMarkLArI()) break lab2;
               this.bra = this.cursor;
               this.sliceDel();
               break;
-            } catch (e) { if (!caught(e, LAB2)) throw e; }
+            }
             this.cursor = this.limit - v25;
-            try {
-              if (!this.rMarkSU()) throw LAB2;
+            lab2: {
+              if (!this.rMarkSU()) break lab2;
               this.bra = this.cursor;
               this.sliceDel();
               const v26 = this.limit - this.cursor;
-              try {
+              lab3: {
                 this.ket = this.cursor;
                 if (!this.rMarkLAr()) {
                   this.cursor = this.limit - v26;
-                  throw LAB3;
+                  break lab3;
                 }
                 this.bra = this.cursor;
                 this.sliceDel();
                 if (!this.rStemSuffixChainBeforeKi()) {
                   this.cursor = this.limit - v26;
-                  throw LAB3;
+                  break lab3;
                 }
-              } catch (e) { if (!caught(e, LAB3)) throw e; }
+              }
               break;
-            } catch (e) { if (!caught(e, LAB2)) throw e; }
+            }
             this.cursor = this.limit - v25;
-            if (!this.rStemSuffixChainBeforeKi()) throw LAB1;
+            if (!this.rStemSuffixChainBeforeKi()) break lab1;
             break;
           }
           break;
-        } catch (e) { if (!caught(e, LAB1)) throw e; }
+        }
         this.cursor = this.limit - v18;
-        try {
+        lab1: {
           this.ket = this.cursor;
           while (true) {
             const v27 = this.limit - this.cursor;
-            try {
-              if (!this.rCheckVowelHarmony()) throw LAB2;
-              if (this.findAmongB(a9) === 0) throw LAB2;
+            lab2: {
+              if (!this.rCheckVowelHarmony()) break lab2;
+              if (this.findAmongB(a9) === 0) break lab2;
               break;
-            } catch (e) { if (!caught(e, LAB2)) throw e; }
+            }
             this.cursor = this.limit - v27;
-            if (!this.rCheckVowelHarmony()) throw LAB1;
-            if (this.findAmongB(a2) === 0) throw LAB1;
+            if (!this.rCheckVowelHarmony()) break lab1;
+            if (this.findAmongB(a2) === 0) break lab1;
             break;
           }
           while (true) {
             const v28 = this.limit - this.cursor;
-            try {
-              if (!this.rMarkSU()) throw LAB2;
+            lab2: {
+              if (!this.rMarkSU()) break lab2;
               this.bra = this.cursor;
               this.sliceDel();
               const v29 = this.limit - this.cursor;
-              try {
+              lab3: {
                 this.ket = this.cursor;
                 if (!this.rMarkLAr()) {
                   this.cursor = this.limit - v29;
-                  throw LAB3;
+                  break lab3;
                 }
                 this.bra = this.cursor;
                 this.sliceDel();
                 if (!this.rStemSuffixChainBeforeKi()) {
                   this.cursor = this.limit - v29;
-                  throw LAB3;
+                  break lab3;
                 }
-              } catch (e) { if (!caught(e, LAB3)) throw e; }
+              }
               break;
-            } catch (e) { if (!caught(e, LAB2)) throw e; }
+            }
             this.cursor = this.limit - v28;
-            if (!this.rMarkLArI()) throw LAB1;
+            if (!this.rMarkLArI()) break lab1;
             break;
           }
           break;
-        } catch (e) { if (!caught(e, LAB1)) throw e; }
+        }
         this.cursor = this.limit - v18;
-        try {
+        lab1: {
           this.ket = this.cursor;
-          if (!this.rCheckVowelHarmony()) throw LAB1;
-          if (this.findAmongB(a8) === 0) throw LAB1;
+          if (!this.rCheckVowelHarmony()) break lab1;
+          if (this.findAmongB(a8) === 0) break lab1;
           this.bra = this.cursor;
           this.sliceDel();
           const v30 = this.limit - this.cursor;
-          try {
+          lab2: {
             this.ket = this.cursor;
             while (true) {
               const v31 = this.limit - this.cursor;
-              try {
-                if (!this.rMarkPossessives()) throw LAB3;
+              lab3: {
+                if (!this.rMarkPossessives()) break lab3;
                 this.bra = this.cursor;
                 this.sliceDel();
                 const v32 = this.limit - this.cursor;
-                try {
+                lab4: {
                   this.ket = this.cursor;
                   if (!this.rMarkLAr()) {
                     this.cursor = this.limit - v32;
-                    throw LAB4;
+                    break lab4;
                   }
                   this.bra = this.cursor;
                   this.sliceDel();
                   if (!this.rStemSuffixChainBeforeKi()) {
                     this.cursor = this.limit - v32;
-                    throw LAB4;
+                    break lab4;
                   }
-                } catch (e) { if (!caught(e, LAB4)) throw e; }
+                }
                 break;
-              } catch (e) { if (!caught(e, LAB3)) throw e; }
+              }
               this.cursor = this.limit - v31;
-              try {
-                if (!this.rMarkLAr()) throw LAB3;
+              lab3: {
+                if (!this.rMarkLAr()) break lab3;
                 this.bra = this.cursor;
                 this.sliceDel();
                 const v33 = this.limit - this.cursor;
-                try {
+                lab4: {
                   if (!this.rStemSuffixChainBeforeKi()) {
                     this.cursor = this.limit - v33;
-                    throw LAB4;
+                    break lab4;
                   }
-                } catch (e) { if (!caught(e, LAB4)) throw e; }
+                }
                 break;
-              } catch (e) { if (!caught(e, LAB3)) throw e; }
+              }
               this.cursor = this.limit - v31;
               if (!this.rStemSuffixChainBeforeKi()) {
                 this.cursor = this.limit - v30;
-                throw LAB2;
+                break lab2;
               }
               break;
             }
-          } catch (e) { if (!caught(e, LAB2)) throw e; }
+          }
           break;
-        } catch (e) { if (!caught(e, LAB1)) throw e; }
+        }
         this.cursor = this.limit - v18;
-        try {
+        lab1: {
           this.ket = this.cursor;
           while (true) {
             const v34 = this.limit - this.cursor;
-            try {
-              if (!this.rMarkNUn()) throw LAB2;
+            lab2: {
+              if (!this.rMarkNUn()) break lab2;
               break;
-            } catch (e) { if (!caught(e, LAB2)) throw e; }
+            }
             this.cursor = this.limit - v34;
-            if (!this.rCheckVowelHarmony()) throw LAB1;
-            if (this.findAmongB(a10) === 0) throw LAB1;
-            if (!this.rMarkSuffixWithOptionalYConsonant()) throw LAB1;
+            if (!this.rCheckVowelHarmony()) break lab1;
+            if (this.findAmongB(a10) === 0) break lab1;
+            if (!this.rMarkSuffixWithOptionalYConsonant()) break lab1;
             break;
           }
           this.bra = this.cursor;
           this.sliceDel();
           const v35 = this.limit - this.cursor;
-          try {
+          lab2: {
             while (true) {
               const v36 = this.limit - this.cursor;
-              try {
+              lab3: {
                 this.ket = this.cursor;
-                if (!this.rMarkLAr()) throw LAB3;
+                if (!this.rMarkLAr()) break lab3;
                 this.bra = this.cursor;
                 this.sliceDel();
-                if (!this.rStemSuffixChainBeforeKi()) throw LAB3;
+                if (!this.rStemSuffixChainBeforeKi()) break lab3;
                 break;
-              } catch (e) { if (!caught(e, LAB3)) throw e; }
+              }
               this.cursor = this.limit - v36;
-              try {
+              lab3: {
                 this.ket = this.cursor;
                 while (true) {
                   const v37 = this.limit - this.cursor;
-                  try {
-                    if (!this.rMarkPossessives()) throw LAB4;
+                  lab4: {
+                    if (!this.rMarkPossessives()) break lab4;
                     break;
-                  } catch (e) { if (!caught(e, LAB4)) throw e; }
+                  }
                   this.cursor = this.limit - v37;
-                  if (!this.rMarkSU()) throw LAB3;
+                  if (!this.rMarkSU()) break lab3;
                   break;
                 }
                 this.bra = this.cursor;
                 this.sliceDel();
                 const v38 = this.limit - this.cursor;
-                try {
+                lab4: {
                   this.ket = this.cursor;
                   if (!this.rMarkLAr()) {
                     this.cursor = this.limit - v38;
-                    throw LAB4;
+                    break lab4;
                   }
                   this.bra = this.cursor;
                   this.sliceDel();
                   if (!this.rStemSuffixChainBeforeKi()) {
                     this.cursor = this.limit - v38;
-                    throw LAB4;
+                    break lab4;
                   }
-                } catch (e) { if (!caught(e, LAB4)) throw e; }
+                }
                 break;
-              } catch (e) { if (!caught(e, LAB3)) throw e; }
+              }
               this.cursor = this.limit - v36;
               if (!this.rStemSuffixChainBeforeKi()) {
                 this.cursor = this.limit - v35;
-                throw LAB2;
+                break lab2;
               }
               break;
             }
-          } catch (e) { if (!caught(e, LAB2)) throw e; }
+          }
           break;
-        } catch (e) { if (!caught(e, LAB1)) throw e; }
+        }
         this.cursor = this.limit - v18;
-        try {
+        lab1: {
           this.ket = this.cursor;
-          if (!this.rMarkLArI()) throw LAB1;
+          if (!this.rMarkLArI()) break lab1;
           this.bra = this.cursor;
           this.sliceDel();
           break;
-        } catch (e) { if (!caught(e, LAB1)) throw e; }
+        }
         this.cursor = this.limit - v18;
-        try {
-          if (!this.rStemSuffixChainBeforeKi()) throw LAB1;
+        lab1: {
+          if (!this.rStemSuffixChainBeforeKi()) break lab1;
           break;
-        } catch (e) { if (!caught(e, LAB1)) throw e; }
+        }
         this.cursor = this.limit - v18;
-        try {
+        lab1: {
           this.ket = this.cursor;
           while (true) {
             const v39 = this.limit - this.cursor;
-            try {
-              if (!this.rMarkDA()) throw LAB2;
+            lab2: {
+              if (!this.rMarkDA()) break lab2;
               break;
-            } catch (e) { if (!caught(e, LAB2)) throw e; }
+            }
             this.cursor = this.limit - v39;
-            try {
-              if (!this.rCheckVowelHarmony()) throw LAB2;
-              if (!this.inGroupingB(U)) throw LAB2;
-              if (!this.rMarkSuffixWithOptionalYConsonant()) throw LAB2;
+            lab2: {
+              if (!this.rCheckVowelHarmony()) break lab2;
+              if (!this.inGroupingB(U)) break lab2;
+              if (!this.rMarkSuffixWithOptionalYConsonant()) break lab2;
               break;
-            } catch (e) { if (!caught(e, LAB2)) throw e; }
+            }
             this.cursor = this.limit - v39;
-            if (!this.rCheckVowelHarmony()) throw LAB1;
-            if (this.findAmongB(a4) === 0) throw LAB1;
-            if (!this.rMarkSuffixWithOptionalYConsonant()) throw LAB1;
+            if (!this.rCheckVowelHarmony()) break lab1;
+            if (this.findAmongB(a4) === 0) break lab1;
+            if (!this.rMarkSuffixWithOptionalYConsonant()) break lab1;
             break;
           }
           this.bra = this.cursor;
           this.sliceDel();
           const v40 = this.limit - this.cursor;
-          try {
+          lab2: {
             this.ket = this.cursor;
             while (true) {
               const v41 = this.limit - this.cursor;
-              try {
-                if (!this.rMarkPossessives()) throw LAB3;
+              lab3: {
+                if (!this.rMarkPossessives()) break lab3;
                 this.bra = this.cursor;
                 this.sliceDel();
                 const v42 = this.limit - this.cursor;
-                try {
+                lab4: {
                   this.ket = this.cursor;
                   if (!this.rMarkLAr()) {
                     this.cursor = this.limit - v42;
-                    throw LAB4;
+                    break lab4;
                   }
-                } catch (e) { if (!caught(e, LAB4)) throw e; }
+                }
                 break;
-              } catch (e) { if (!caught(e, LAB3)) throw e; }
+              }
               this.cursor = this.limit - v41;
               if (!this.rMarkLAr()) {
                 this.cursor = this.limit - v40;
-                throw LAB2;
+                break lab2;
               }
               break;
             }
@@ -1262,42 +1253,42 @@ class TurkishStemmer {
             this.ket = this.cursor;
             if (!this.rStemSuffixChainBeforeKi()) {
               this.cursor = this.limit - v40;
-              throw LAB2;
+              break lab2;
             }
-          } catch (e) { if (!caught(e, LAB2)) throw e; }
+          }
           break;
-        } catch (e) { if (!caught(e, LAB1)) throw e; }
+        }
         this.cursor = this.limit - v18;
         this.ket = this.cursor;
         while (true) {
           const v43 = this.limit - this.cursor;
-          try {
-            if (!this.rMarkPossessives()) throw LAB1;
+          lab1: {
+            if (!this.rMarkPossessives()) break lab1;
             break;
-          } catch (e) { if (!caught(e, LAB1)) throw e; }
+          }
           this.cursor = this.limit - v43;
-          if (!this.rMarkSU()) throw LAB0;
+          if (!this.rMarkSU()) break lab0;
           break;
         }
         this.bra = this.cursor;
         this.sliceDel();
         const v44 = this.limit - this.cursor;
-        try {
+        lab1: {
           this.ket = this.cursor;
           if (!this.rMarkLAr()) {
             this.cursor = this.limit - v44;
-            throw LAB1;
+            break lab1;
           }
           this.bra = this.cursor;
           this.sliceDel();
           if (!this.rStemSuffixChainBeforeKi()) {
             this.cursor = this.limit - v44;
-            throw LAB1;
+            break lab1;
           }
-        } catch (e) { if (!caught(e, LAB1)) throw e; }
+        }
         break;
       }
-    } catch (e) { if (!caught(e, LAB0)) throw e; }
+    }
     this.cursor = this.limit - v17;
     if (!this.stripped) return;
 
@@ -1308,104 +1299,104 @@ class TurkishStemmer {
     this.limitBackward = this.cursor;
     this.cursor = this.limit;
     const v45 = this.limit - this.cursor;
-    try {
-      if (!this.eqSB("ad")) throw LAB0;
+    lab0: {
+      if (!this.eqSB("ad")) break lab0;
       const v46 = this.limit - this.cursor;
-      try {
+      lab1: {
         if (!this.eqSB("soy")) {
           this.cursor = this.limit - v46;
-          throw LAB1;
+          break lab1;
         }
-      } catch (e) { if (!caught(e, LAB1)) throw e; }
-      if (this.cursor > this.limitBackward) throw LAB0;
+      }
+      if (this.cursor > this.limitBackward) break lab0;
       return;
-    } catch (e) { if (!caught(e, LAB0)) throw e; }
+    }
     this.cursor = this.limit - v45;
     const v47 = this.limit - this.cursor;
-    try {
+    lab0: {
       this.ket = this.cursor;
       this.bra = this.cursor;
       while (true) {
-        try {
-          if (this.cursor <= this.limitBackward || this.current[this.cursor - 1] !== "d") throw LAB1;
+        lab1: {
+          if (this.cursor <= this.limitBackward || this.current[this.cursor - 1] !== "d") break lab1;
           this.cursor -= 1;
           break;
-        } catch (e) { if (!caught(e, LAB1)) throw e; }
-        if (this.cursor <= this.limitBackward || this.current[this.cursor - 1] !== "g") throw LAB0;
+        }
+        if (this.cursor <= this.limitBackward || this.current[this.cursor - 1] !== "g") break lab0;
         this.cursor -= 1;
         break;
       }
-      if (!this.goOutGroupingB(vowel)) throw LAB0;
+      if (!this.goOutGroupingB(vowel)) break lab0;
       while (true) {
         const v48 = this.limit - this.cursor;
-        try {
+        lab1: {
           while (true) {
-            try {
-              if (this.cursor <= this.limitBackward || this.current[this.cursor - 1] !== "a") throw LAB2;
+            lab2: {
+              if (this.cursor <= this.limitBackward || this.current[this.cursor - 1] !== "a") break lab2;
               this.cursor -= 1;
               break;
-            } catch (e) { if (!caught(e, LAB2)) throw e; }
-            if (this.cursor <= this.limitBackward || this.current[this.cursor - 1] !== "ı") throw LAB1;
+            }
+            if (this.cursor <= this.limitBackward || this.current[this.cursor - 1] !== "ı") break lab1;
             this.cursor -= 1;
             break;
           }
           this.sliceFrom("ı");
           break;
-        } catch (e) { if (!caught(e, LAB1)) throw e; }
+        }
         this.cursor = this.limit - v48;
-        try {
+        lab1: {
           while (true) {
-            try {
-              if (this.cursor <= this.limitBackward || this.current[this.cursor - 1] !== "e") throw LAB2;
+            lab2: {
+              if (this.cursor <= this.limitBackward || this.current[this.cursor - 1] !== "e") break lab2;
               this.cursor -= 1;
               break;
-            } catch (e) { if (!caught(e, LAB2)) throw e; }
-            if (this.cursor <= this.limitBackward || this.current[this.cursor - 1] !== "i") throw LAB1;
+            }
+            if (this.cursor <= this.limitBackward || this.current[this.cursor - 1] !== "i") break lab1;
             this.cursor -= 1;
             break;
           }
           this.sliceFrom("i");
           break;
-        } catch (e) { if (!caught(e, LAB1)) throw e; }
+        }
         this.cursor = this.limit - v48;
-        try {
+        lab1: {
           while (true) {
-            try {
-              if (this.cursor <= this.limitBackward || this.current[this.cursor - 1] !== "o") throw LAB2;
+            lab2: {
+              if (this.cursor <= this.limitBackward || this.current[this.cursor - 1] !== "o") break lab2;
               this.cursor -= 1;
               break;
-            } catch (e) { if (!caught(e, LAB2)) throw e; }
-            if (this.cursor <= this.limitBackward || this.current[this.cursor - 1] !== "u") throw LAB1;
+            }
+            if (this.cursor <= this.limitBackward || this.current[this.cursor - 1] !== "u") break lab1;
             this.cursor -= 1;
             break;
           }
           this.sliceFrom("u");
           break;
-        } catch (e) { if (!caught(e, LAB1)) throw e; }
+        }
         this.cursor = this.limit - v48;
         while (true) {
-          try {
-            if (this.cursor <= this.limitBackward || this.current[this.cursor - 1] !== "ö") throw LAB1;
+          lab1: {
+            if (this.cursor <= this.limitBackward || this.current[this.cursor - 1] !== "ö") break lab1;
             this.cursor -= 1;
             break;
-          } catch (e) { if (!caught(e, LAB1)) throw e; }
-          if (this.cursor <= this.limitBackward || this.current[this.cursor - 1] !== "ü") throw LAB0;
+          }
+          if (this.cursor <= this.limitBackward || this.current[this.cursor - 1] !== "ü") break lab0;
           this.cursor -= 1;
           break;
         }
         this.sliceFrom("ü");
         break;
       }
-    } catch (e) { if (!caught(e, LAB0)) throw e; }
+    }
     this.cursor = this.limit - v47;
     const v49 = this.limit - this.cursor;
-    try {
+    lab0: {
       this.ket = this.cursor;
       const amongVar = this.findAmongB(a23);
-      if (amongVar === 0) throw LAB0;
+      if (amongVar === 0) break lab0;
       this.bra = this.cursor;
       this.sliceFrom(as23[amongVar - 1]);
-    } catch (e) { if (!caught(e, LAB0)) throw e; }
+    }
     this.cursor = this.limit - v49;
     this.cursor = this.limitBackward;
   }
