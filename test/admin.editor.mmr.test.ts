@@ -39,6 +39,7 @@ function stubElement(id = ""): StubNode {
     disabled: false,
     title: "",
     type: "",
+    options: [],
     placeholder: "",
     classList: {
       add: (...names: string[]) => names.forEach((name) => classes.add(name)),
@@ -112,6 +113,8 @@ type Editor = {
 const panel = (await import(new URL("../admin/js/state.js", import.meta.url).href)) as Panel;
 const editor = (await import(new URL("../admin/js/views/editor.js", import.meta.url).href)) as Editor;
 
+const serverInfo = (await import(new URL("../admin/js/serverInfo.js", import.meta.url).href)) as { applyServerInfo(): void };
+
 const field = (id: string) => byId.get(id)!;
 
 beforeEach(() => {
@@ -183,5 +186,16 @@ describe("the MMR fields of the collection editor", () => {
     editor.syncMmrFields(null);
     assert.equal(field("editMmr").checked, false, "a new collection starts without MMR");
     assert.equal(field("editMmrLambda").value, "");
+  });
+
+  it("a form that was open before the server info arrived gets the default and the limits when it does", () => {
+    panel.state.serverInfo = null;
+    field("editMmrLambda").placeholder = "";
+    editor.syncMmrFields(null);
+    assert.equal(field("editMmrLambda").placeholder, "", "nothing is known yet, and the panel does not guess");
+
+    panel.state.serverInfo = { mmr: { defaultLambda: 0.5, minLambda: 0, maxLambda: 1 } };
+    serverInfo.applyServerInfo();
+    assert.equal(field("editMmrLambda").placeholder, "Default: 0.5");
   });
 });
