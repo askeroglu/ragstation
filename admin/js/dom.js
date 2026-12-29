@@ -421,6 +421,8 @@ export const VALIDATION_FIELD_LABELS = {
     keywordWeight: "Keyword weight",
     neighbourPassages: "Neighbouring passages",
     neighbourWindow: "Chunks on each side",
+    mmr: "MMR diversity",
+    mmrLambda: "MMR lambda",
     ocr: "OCR",
     ocrLanguages: "OCR languages",
     jsonMapping: "JSON record mapping",

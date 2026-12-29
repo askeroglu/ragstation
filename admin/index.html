@@ -1185,6 +1185,24 @@
                         </div>
                     </section>
 
+                    <section id="editMmrSection" class="space-y-3 border-t border-slate-100 pt-4">
+                        <h4 class="text-xs font-bold text-indigo-600 uppercase tracking-wider">MMR diversity</h4>
+                        <p class="text-xs text-slate-500">A vector search often finds the best passage several times in near-identical chunks — overlapping neighbours, repeated paragraphs — and then the first passages say little more than the first one. MMR (Maximal Marginal Relevance) re-picks the candidates the search already fetched: the first pick is still the question's closest passage, but every next one is the best trade-off of closeness against resemblance to what was already picked, so the passages vary. With a reranker the picks are the pool it scores, so the reranker orders a varied set instead of variations of one passage. It applies at once, with no re-index — nothing is embedded again. The honest cost: a hit that was only ever found through near-copies of one passage can drop out of the first passages, which is why it is a choice per collection and not the default.</p>
+                        <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
+                            <div class="md:col-span-2">
+                                <label class="flex items-center gap-2 text-sm text-slate-700" for="editMmr">
+                                    <input type="checkbox" id="editMmr" class="h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500">
+                                    MMR diversity
+                                </label>
+                            </div>
+                            <div>
+                                <label class="block text-xs font-medium text-slate-500 mb-1" for="editMmrLambda">Relevance against diversity (lambda)</label>
+                                <input type="number" min="0" max="1" step="0.05" id="editMmrLambda" class="w-full p-2 border border-slate-200 rounded-lg text-sm">
+                                <p class="mt-1 text-xs text-slate-500">Empty means the default. Higher favours relevance (1: the search as it is, no diversity), lower favours variety (0: only variety).</p>
+                            </div>
+                        </div>
+                    </section>
+
                     <section id="editReranking" class="space-y-3 border-t border-slate-100 pt-4">
                         <h4 class="text-xs font-bold text-indigo-600 uppercase tracking-wider">Reranking</h4>
                         <p class="text-xs text-slate-500">A reranker reads each candidate passage together with the question and puts the best first, which finds the right passage more often than the search alone. Example: with 5 results and 10 candidates, the search takes the 10 closest passages, the reranker scores them from 0 to 1 and the best 5 are returned. It applies at once, with no re-index. If the model is still loading or busy, searches keep working in the usual order. You can add other rerankers under Retrieval models.</p>

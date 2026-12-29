@@ -213,7 +213,7 @@ Each collection you create gets its own folder for documents. You add documents 
 3. Click **Re-index now**, confirm, and wait until the job is `succeeded` in **Jobs**. The job shows how many chunks are embedded so far; if it fails, the error is shown there.
 4. Use the **Try it** tab to search.
 
-After you upload documents, the Documents tab asks you to re-index again. Re-indexing builds a new index in the background, and searches keep using the old one until it is ready. Only new and changed files are read and embedded again; unchanged ones are copied from the current index (tick **Rebuild everything** in the confirmation to redo them all). A deleted document leaves the search results right away; no re-index is needed.
+After you upload documents, the Documents tab asks you to re-index again. Re-indexing builds a new index in the background, and searches keep using the old one until it is ready. Only new and changed files are read and embedded again; unchanged ones are copied from the current index (tick **Rebuild everything** in the confirmation to redo them all). A deleted document leaves the search results right away; no re-index is needed. Every row also has **Out of search**: the document's passages leave the index at once and no re-index brings them back, but the file itself stays in the collection, dimmed and marked — for a superseded policy or a draft that must not answer questions but must not be lost either. **Back in search** starts the re-index that reads it in again.
 
 **The same over the API** (the admin panel uses exactly these endpoints). Sign-in is always on, so admin calls need the session cookie, and every change also needs a one-time action token for its method and path:
 
