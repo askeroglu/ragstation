@@ -523,6 +523,7 @@ export function clearEditorForm() {
     syncRerankFields(null);
     syncHybridFields(null);
     syncNeighbourFields(null);
+    syncMmrFields(null);
     syncOcrFields(null);
     syncJsonFields(null);
     syncSourceFields(null);
@@ -663,6 +664,29 @@ export function syncNeighbourCreateDefault() {
     const checkbox = elements.editNeighbourPassages;
     if (!checkbox || elements.editId?.value || checkbox.dataset.touched === "1") return;
     checkbox.checked = state.configDefaults?.collectionDefaults?.neighbourPassages === true;
+}
+
+/** The limits of the MMR lambda come from GET /v1/admin/server-info (mmr); the panel keeps no copy. */
+export function syncMmrOptions() {
+    const lambda = elements.editMmrLambda;
+    const mmr = state.serverInfo?.mmr;
+    if (!lambda || !mmr) return;
+    if (Number.isFinite(mmr.minLambda)) lambda.min = String(mmr.minLambda);
+    if (Number.isFinite(mmr.maxLambda)) lambda.max = String(mmr.maxLambda);
+    lambda.placeholder = Number.isFinite(mmr.defaultLambda) ? `Default: ${mmr.defaultLambda}` : "";
+}
+
+/**
+ * Fills the MMR fields from a collection (null: a new collection). There is no server-wide default for the
+ * switch itself — a collection that names nothing starts without MMR — so a new collection's box starts
+ * unchecked and untouched means exactly that.
+ */
+export function syncMmrFields(collection) {
+    const checkbox = elements.editMmr;
+    if (!checkbox) return;
+    syncMmrOptions();
+    checkbox.checked = collection?.mmr === true;
+    if (elements.editMmrLambda) elements.editMmrLambda.value = collection?.mmrLambda ?? "";
 }
 
 /** Canonical form of the language input: comma/space separated, lower case, duplicates removed, sorted like the server. */
@@ -934,6 +958,7 @@ export function setupEditorTab(collection) {
     syncRerankFields(collection);
     syncHybridFields(collection);
     syncNeighbourFields(collection);
+    syncMmrFields(collection);
     syncOcrFields(collection);
     syncJsonFields(collection);
     syncSourceFields(collection);
@@ -988,6 +1013,8 @@ export function readEditorValues() {
         keywordWeight: readOptionalNumber(EDIT_FIELD_IDS.keywordWeight),
         neighbourPassages: document.getElementById(EDIT_FIELD_IDS.neighbourPassages)?.checked === true,
         neighbourWindow: readOptionalNumber(EDIT_FIELD_IDS.neighbourWindow),
+        mmr: document.getElementById(EDIT_FIELD_IDS.mmr)?.checked === true,
+        mmrLambda: readOptionalNumber(EDIT_FIELD_IDS.mmrLambda),
         ocr: document.getElementById(EDIT_FIELD_IDS.ocr)?.checked === true,
         ocrLanguages: parseOcrLanguageInput(document.getElementById(EDIT_FIELD_IDS.ocrLanguages)?.value).join(", "),
         jsonTextField: readTrimmed(EDIT_FIELD_IDS.jsonTextField),
@@ -1012,7 +1039,7 @@ export function validateCollectionForm(mode) {
     if (mode === "create" && sourceFolderChoiceMissing()) {
         errors.push("Choose the server folder, or choose Upload documents.");
     }
-    for (const field of ["chunkSize", "chunkOverlap", "retrievalK", "retrievalDistanceThreshold", "rerankCandidates", "rerankMinScore", "keywordWeight", "neighbourWindow"]) {
+    for (const field of ["chunkSize", "chunkOverlap", "retrievalK", "retrievalDistanceThreshold", "rerankCandidates", "rerankMinScore", "keywordWeight", "neighbourWindow", "mmrLambda"]) {
         if (Number.isNaN(values[field])) errors.push(`${formatValidationFieldLabel(field)} must be a number.`);
     }
     return errors;
@@ -1049,6 +1076,9 @@ export function buildCollectionPayload(mode) {
         // Same for neighbouring passages: left untouched, the new collection takes the server default.
         if (elements.editNeighbourPassages?.dataset.touched === "1") payload.neighbourPassages = values.neighbourPassages;
         addIfNumber(payload, "neighbourWindow", values.neighbourWindow);
+        // MMR has no server-wide default: unchecked is the same as the field never sent, so only a ticked box goes.
+        if (values.mmr) payload.mmr = true;
+        addIfNumber(payload, "mmrLambda", values.mmrLambda);
         if (elements.editOcr?.dataset.touched === "1") payload.ocr = values.ocr;
         const createOcrLanguages = parseOcrLanguageInput(values.ocrLanguages);
         if (values.ocr && createOcrLanguages.length > 0) payload.ocrLanguages = createOcrLanguages;
@@ -1096,6 +1126,9 @@ export function buildCollectionPayload(mode) {
     // Neighbouring passages: same; an emptied window goes back to the default (null).
     if (values.neighbourPassages !== initial.neighbourPassages) payload.neighbourPassages = values.neighbourPassages;
     if (!Number.isNaN(values.neighbourWindow) && values.neighbourWindow !== initial.neighbourWindow) payload.neighbourWindow = values.neighbourWindow ?? null;
+    // MMR diversity: same; an emptied lambda goes back to the default (null).
+    if (values.mmr !== initial.mmr) payload.mmr = values.mmr;
+    if (!Number.isNaN(values.mmrLambda) && values.mmrLambda !== initial.mmrLambda) payload.mmrLambda = values.mmrLambda ?? null;
 
     // OCR and its languages shape the files that need OCR; the next incremental re-index reads those files again.
     if (values.ocr !== initial.ocr) payload.ocr = values.ocr;

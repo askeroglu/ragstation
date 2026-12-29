@@ -238,7 +238,16 @@ Public collection list and detail responses use a sanitized DTO:
       "chunkOverlap": 200,
       "embeddingProvider": "builtin",
       "embeddingModel": "onnx-community/embeddinggemma-2-ONNX",
-      "embeddingServiceId": null
+      "embeddingServiceId": null,
+      "ocr": false,
+      "ocrLanguages": null,
+      "jsonMapping": {
+        "textField": "text",
+        "idField": "id",
+        "metadataFields": null
+      },
+      "sourceFolder": null,
+      "vectorStore": "chroma"
     },
     "desiredSnapshot": {
       "distanceMetric": "cosine",
@@ -246,10 +255,20 @@ Public collection list and detail responses use a sanitized DTO:
       "chunkOverlap": 200,
       "embeddingProvider": "builtin",
       "embeddingModel": "onnx-community/embeddinggemma-2-ONNX",
-      "embeddingServiceId": null
+      "embeddingServiceId": null,
+      "ocr": false,
+      "ocrLanguages": null,
+      "jsonMapping": {
+        "textField": "text",
+        "idField": "id",
+        "metadataFields": null
+      },
+      "sourceFolder": null,
+      "vectorStore": "chroma"
     },
     "changedFields": [],
     "documentsChanged": false,
+    "reasons": [],
     "note": "The index matches the saved settings."
   },
   "readyUrl": "/v1/rag/collections/col_123/ready",
@@ -297,7 +316,16 @@ Example response:
           "chunkOverlap": 200,
           "embeddingProvider": "builtin",
           "embeddingModel": "onnx-community/embeddinggemma-2-ONNX",
-          "embeddingServiceId": null
+          "embeddingServiceId": null,
+          "ocr": false,
+          "ocrLanguages": null,
+          "jsonMapping": {
+            "textField": "text",
+            "idField": "id",
+            "metadataFields": null
+          },
+          "sourceFolder": null,
+          "vectorStore": "chroma"
         },
         "desiredSnapshot": {
           "distanceMetric": "cosine",
@@ -305,10 +333,20 @@ Example response:
           "chunkOverlap": 200,
           "embeddingProvider": "builtin",
           "embeddingModel": "onnx-community/embeddinggemma-2-ONNX",
-          "embeddingServiceId": null
+          "embeddingServiceId": null,
+          "ocr": false,
+          "ocrLanguages": null,
+          "jsonMapping": {
+            "textField": "text",
+            "idField": "id",
+            "metadataFields": null
+          },
+          "sourceFolder": null,
+          "vectorStore": "chroma"
         },
         "changedFields": [],
         "documentsChanged": false,
+        "reasons": [],
         "note": "The index matches the saved settings."
       },
       "readyUrl": "/v1/rag/collections/col_123/ready",
@@ -1093,5 +1131,5 @@ Example error envelope (`status` is the HTTP status, also inside a stream's `err
 ## Structured Validation Errors
 
 - Error responses may include `requestId`. Preserve and log it.
-- Schema-validation failures commonly include `details.issues`, especially on `INVALID_REQUEST_BODY`. Each issue has a `message` and names the field: `path` (the field path) for request bodies, `key` (the setting) for `PUT /v1/admin/settings` ([admin docs](admin_api_endpoints.md#put-v1adminsettings)). The wording and any other fields may change between releases, so show the message and do not parse it.
+- Schema-validation failures commonly include `details.issues`, especially on `INVALID_REQUEST_BODY`. Each issue has a `message` and names the field: `path` (the field path) for request bodies, `keys` for fields the body may not have (their `path` is the object that holds them), `key` (the setting) for a refused value in `PUT /v1/admin/settings` ([admin docs](admin_api_endpoints.md#put-v1adminsettings)). The wording and any other fields may change between releases, so show the message and do not parse it.
 - Query/retrieve failures may also include the effective `embeddingProvider` / `embeddingModel` and (for query) the `chatModel` / `chatServiceId` in `details` for troubleshooting. The chat and embedding API keys are never included.

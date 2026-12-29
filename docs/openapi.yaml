@@ -638,8 +638,10 @@ paths:
               properties:
                 method:
                   type: string
+                  minLength: 1
                 path:
                   type: string
+                  minLength: 1
       responses:
         "200":
           description: Signed action token and expiry timestamp
@@ -917,10 +919,11 @@ paths:
       operationId: updateAdminSettings
       summary: Change settings (manageSettings; action token); applies at once, no restart
       description: >-
-        Send only what changed. null sets a setting back to its default (an optional setting: empty). The
-        values are validated as a whole (every key known, every value in range, chunkOverlap smaller than
-        chunkSize); either every change is saved or none. The audit log records settings_update with
-        details.changedSettings and details.changes (from and to; secrets are never written).
+        Send only what changed. `values` is the only accepted top-level field. null sets a setting back to its
+        default (an optional setting: empty). The values are validated as a whole (every key known, every value
+        in range, chunkOverlap smaller than chunkSize); either every change is saved or none. The audit log
+        records settings_update with details.changedSettings and details.changes (from and to; secrets are never
+        written).
       security:
         - AdminSessionCookie: []
       parameters:
@@ -939,7 +942,9 @@ paths:
               schema:
                 $ref: "#/components/schemas/SettingsUpdateResponse"
         "400":
-          description: INVALID_REQUEST_BODY with details.issues [{ key, message }]
+          description: >-
+            INVALID_REQUEST_BODY with details.issues [{ key, message }]; for a top-level field other than values the
+            issue lists it in keys instead. Nothing is saved either way.
           content:
             application/json:
               schema:
@@ -1515,6 +1520,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/CollectionSnippetsResponse"
+        "400":
+          description: INVALID_REQUEST_BODY (the mode parameter is neither query nor retrieve; details.mode names the mode sent)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiErrorResponse"
         "401":
           $ref: "#/components/responses/ApiError"
         "403":
@@ -2568,7 +2579,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ApiErrorResponse"
         "409":
-          description: RETRIEVAL_MODEL_EXISTS (the model is not failed)
+          description: RETRIEVAL_MODEL_STATE_CONFLICT (the model is not failed)
           content:
             application/json:
               schema:
@@ -2970,6 +2981,8 @@ paths:
                       type: string
         "401":
           $ref: "#/components/responses/ApiError"
+        "500":
+          $ref: "#/components/responses/ApiError"
   /v1/admin/audit-log/access-keys:
     get:
       tags: [Admin Audit]
@@ -3008,6 +3021,8 @@ paths:
                         deleted:
                           type: boolean
         "401":
+          $ref: "#/components/responses/ApiError"
+        "500":
           $ref: "#/components/responses/ApiError"
   /v1/admin/audit-log:
     get:
@@ -3486,7 +3501,6 @@ components:
             - EMBEDDING_SERVICE_READ_ONLY
             - CHAT_SERVICE_NOT_FOUND
             - CHAT_SERVICE_IN_USE
-            - CHAT_SERVICE_READ_ONLY
             - CHAT_MODEL_MISSING
             - ACCESS_KEY_INVALID
             - ACCESS_KEY_REQUIRED
@@ -5614,8 +5628,9 @@ components:
             server. null or omitted = the default list (server-info ocr.defaultLanguages). It only affects the index
             while ocr is true; changing it then is reindex-bound. Unknown codes are 400 INVALID_REQUEST_BODY.
         jsonMapping:
-          allOf:
+          oneOf:
             - $ref: "#/components/schemas/JsonMappingInput"
+            - type: "null"
           description: >-
             How records of .json and .jsonl files become documents. Omitted = the default in server-info
             jsonMapping.defaultMapping. Reindex-bound; changing it re-reads only JSON/JSON Lines files at the next
@@ -5760,8 +5775,9 @@ components:
             (server-info ocr.defaultLanguages). They only affect the index while ocr is true; changing them then is
             reindex-bound. Unknown codes are 400 INVALID_REQUEST_BODY.
         jsonMapping:
-          allOf:
+          oneOf:
             - $ref: "#/components/schemas/JsonMappingInput"
+            - type: "null"
           description: >-
             How records of .json and .jsonl files become documents. Omitted leaves it unchanged; null resets it to
             the default. The object is replaced as a whole, not merged. Reindex-bound; changing it re-reads only
@@ -7056,6 +7072,8 @@ components:
           description: The one-time code the server prints while it has no user.
         username:
           type: string
+          minLength: 1
+          maxLength: 64
           description: 1-64 characters, letters, digits, dot, dash or underscore (stored in lower case).
         password:
           type: string
@@ -7124,6 +7142,8 @@ components:
       properties:
         username:
           type: string
+          minLength: 1
+          maxLength: 64
         password:
           type: string
           minLength: 12
@@ -7270,6 +7290,7 @@ components:
           properties:
             serviceId:
               type: string
+              minLength: 1
         - type: object
           additionalProperties: false
           required: [baseUrl]
@@ -7352,6 +7373,7 @@ components:
       properties:
         serviceId:
           type: string
+          minLength: 1
           description: The id of one of the tenant's chat services.
         model:
           type: string

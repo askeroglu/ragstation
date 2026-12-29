@@ -113,6 +113,11 @@ import { isActiveJob, summarizeJobProgress, type IndexJobProgressSummary } from 
 
 type UploadRequest = Request & { uploadFolder?: string; rejectedUploads?: RejectedUpload[] };
 
+/** `POST /jobs/bulk-delete`: `{ jobIds: [...] }` and nothing else; a blank id or an empty list is refused too. */
+const jobDeleteBodySchema = z.strictObject({
+  jobIds: z.array(z.string().trim().min(1)).min(1),
+});
+
 /**
  * The route that opens one document (`GET /collections/:collectionId/file-content?name=...`, router-relative),
  * matched to give its security headers before the sign-in check. The route itself is registered with the same
@@ -442,33 +447,12 @@ export function createAdminRouter(deps: AppDependencies, runtimeConfig: Resolved
   }
 
   function parseJobDeleteBody(body: unknown): string[] {
-    if (!body || typeof body !== "object" || Array.isArray(body)) {
-      throw new HttpError(400, "INVALID_REQUEST_BODY", "Invalid job delete payload.");
+    const parsed = jobDeleteBodySchema.safeParse(body);
+    if (!parsed.success) {
+      throw new HttpError(400, "INVALID_REQUEST_BODY", "Invalid job delete payload.", { issues: parsed.error.issues });
     }
 
-    const rawJobIds = (body as { jobIds?: unknown }).jobIds;
-    if (!Array.isArray(rawJobIds)) {
-      throw new HttpError(400, "INVALID_REQUEST_BODY", "Invalid job delete payload.");
-    }
-
-    const jobIds = rawJobIds.map((value) => {
-      if (typeof value !== "string") {
-        throw new HttpError(400, "INVALID_REQUEST_BODY", "Invalid job delete payload.");
-      }
-
-      const trimmed = value.trim();
-      if (!trimmed) {
-        throw new HttpError(400, "INVALID_REQUEST_BODY", "Invalid job delete payload.");
-      }
-      return trimmed;
-    });
-
-    const uniqueJobIds = [...new Set(jobIds)];
-    if (uniqueJobIds.length === 0) {
-      throw new HttpError(400, "INVALID_REQUEST_BODY", "Invalid job delete payload.");
-    }
-
-    return uniqueJobIds;
+    return [...new Set(parsed.data.jobIds)];
   }
 
   // Failed and refused sign-ins of one name from one address: at most one audit row a minute (a guessing loop).
@@ -694,7 +678,7 @@ export function createAdminRouter(deps: AppDependencies, runtimeConfig: Resolved
   const embeddingServiceKind: ServiceKind = {
     label: "embedding service",
     labelWithArticle: "an embedding service",
-    codes: { notFound: "EMBEDDING_SERVICE_NOT_FOUND", readOnly: "EMBEDDING_SERVICE_READ_ONLY", inUse: "EMBEDDING_SERVICE_IN_USE" },
+    codes: { notFound: "EMBEDDING_SERVICE_NOT_FOUND", inUse: "EMBEDDING_SERVICE_IN_USE" },
     reservedNames: [BUILTIN_EMBEDDING_SERVICE_NAME],
     onLimitChanged: (serviceId, maxParallelRequests) => setServiceDocumentLimit(serviceId, maxParallelRequests),
     onDeleted: (serviceId) => forgetEmbeddingService(serviceId),
@@ -726,6 +710,7 @@ export function createAdminRouter(deps: AppDependencies, runtimeConfig: Resolved
     },
     specialEntry: (serviceId) => serviceId === BUILTIN_EMBEDDING_SERVICE_ID
       ? {
+        code: "EMBEDDING_SERVICE_READ_ONLY" as const,
         readOnlyMessage: "The built-in model is part of the backend; it cannot be changed or deleted.",
         testMessage: "The built-in model runs inside the backend; there is no connection to test.",
       }
@@ -1327,6 +1312,8 @@ export function createAdminRouter(deps: AppDependencies, runtimeConfig: Resolved
         parsed.data.embeddingServiceId,
         "create",
       )) ?? undefined;
+      // The prompt is stored the way the create route stores it, so the impact names the change a create would make.
+      input.systemPrompt = (await storedCollectionSystemPrompt(context, parsed.data.systemPrompt)) ?? undefined;
       const validation = await validateCollectionDraft(
         buildCreateValidationDraft(input),
         runtimeConfig,
@@ -1354,7 +1341,11 @@ export function createAdminRouter(deps: AppDependencies, runtimeConfig: Resolved
       }
 
       const validation = await validateCollectionDraft(
-        buildUpdateValidationDraft(collection, await withUpdateEmbeddingService(context, collection, parsed.data)),
+        buildUpdateValidationDraft(collection, await withUpdateEmbeddingService(context, collection, {
+          ...parsed.data,
+          // Stored the way the PATCH route stores it, so the impact names the change a PATCH would make.
+          systemPrompt: await storedCollectionSystemPrompt(context, parsed.data.systemPrompt),
+        })),
         runtimeConfig,
         deps.registry!,
         context,

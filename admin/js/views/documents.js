@@ -4,6 +4,7 @@ import { confirmDialog } from "../dialog.js";
 import { SLOW_SERVER_TEXT, appendChildren, appendText, clearNode, createBadge, createButton, createEl, formatBytes, formatCount, formatDateTime, showErrorToast, showToast, startSlowNotice } from "../dom.js";
 import { describeUploadLimits } from "../serverInfo.js";
 import { elements, state } from "../state.js";
+import { watchJob } from "../jobWatch.js";
 import { applyRequestProgress, runUpload, uploadFinishedMessage, uploadReportComplete } from "../uploads.js";
 import { loadAdminCollectionDetail, mergeCollectionIntoState } from "./collections.js";
 import { reindexCollection, renderCollectionIndexStateBanner } from "./inspector.js";
@@ -326,10 +327,18 @@ export function renderCollectionFiles() {
         }
         if (pendingAdded.has(file.name)) nameCell.appendChild(createBadge("Not indexed yet", "ml-2 bg-amber-100 text-amber-700"));
         else if (pendingChanged.has(file.name)) nameCell.appendChild(createBadge("Changed since indexing", "ml-2 bg-sky-100 text-sky-700"));
+        if (file.includeInSearch === false) {
+            // Taken out of search by an admin: deliberate, so slate rather than the amber of "not searchable yet" —
+            // but the row stays fully visible, because the switch never hides a document from the people who manage it.
+            row.classList.add("opacity-60");
+            const outOfSearch = createBadge("Out of search", "ml-2 bg-slate-200 text-slate-600");
+            outOfSearch.title = "Its passages are out of the index and index jobs skip it. Use Back in search to read it back in.";
+            nameCell.appendChild(outOfSearch);
+        }
         row.appendChild(nameCell);
         row.appendChild(createEl("td", "px-3 py-2 text-slate-500 whitespace-nowrap", formatBytes(file.sizeBytes)));
         row.appendChild(createEl("td", "px-3 py-2 text-slate-500 whitespace-nowrap", formatDateTime(file.modifiedAt)));
-        const actionCell = createEl("td", "px-3 py-2 text-right");
+        const actionCell = createEl("td", "px-3 py-2 text-right whitespace-nowrap");
         // Open: the document itself in a new browser tab (the route streams the file with its own security
         // headers — inline for PDF/PNG/JPEG/TXT/MD, a download for everything else). Every role that may
         // list the files may open them, so the link has no capability gate of its own, like the tab itself.
@@ -339,6 +348,19 @@ export function renderCollectionFiles() {
         openLink.rel = "noopener noreferrer";
         openLink.title = `Open ${file.name} in a new tab`;
         actionCell.appendChild(openLink);
+        if (canManage) {
+            // The includeInSearch switch is the one document mutation that is not a write to the files, so a
+            // server-folder collection — read-only otherwise — offers it too.
+            // The desired state is the opposite of what the document is: the hidden one is read back in (true),
+            // the visible one is taken out (false) — which is exactly the hidden flag itself.
+            const isOutOfSearch = file.includeInSearch === false;
+            actionCell.appendChild(createButton(
+                isOutOfSearch ? "Back in search" : "Out of search",
+                "ml-2 text-slate-500 hover:text-slate-700 text-xs font-bold",
+                () => patchDocumentIncludeInSearch(file.name, isOutOfSearch),
+                { title: isOutOfSearch ? `Read ${file.name} back into search` : `Take ${file.name} out of search without deleting it` },
+            ));
+        }
         if (canManage && writable) {
             actionCell.appendChild(createButton(
                 "Delete",
@@ -590,6 +612,58 @@ export async function deleteCollectionDocument(fileName) {
         showToast(`Deleted ${fileName}. It no longer appears in search results.`, "success");
     } catch (error) {
         showErrorToast(error, "Delete failed");
+    } finally {
+        await refreshSelectedCollectionAfterFileChange();
+    }
+}
+
+/**
+ * Takes one document out of search or reads it back in (PATCH .../files/:fileName, the includeInSearch switch).
+ * Hiding removes its passages from the index at once while the file stays in the collection; showing it again
+ * starts the re-index that reads it back (the server answers with the job). Nothing here is written to the files,
+ * which is why a server-folder collection offers the switch too.
+ */
+export async function patchDocumentIncludeInSearch(fileName, includeInSearch) {
+    const collection = state.selectedCollection;
+    if (!collection) return;
+    if (!canAdminAction("manageDocuments")) {
+        showToast("Your role cannot change documents.", "error");
+        return;
+    }
+    const confirmed = await confirmDialog(
+        includeInSearch
+            ? {
+                title: `Read "${fileName}" back into search?`,
+                message: "A re-index starts that reads the document back in; it answers questions again when the job finishes.",
+                confirmLabel: "Back in search",
+            }
+            : {
+                title: `Take "${fileName}" out of search?`,
+                message: "Its passages leave the index at once and no re-index brings them back, but the file itself stays in the collection. Use Back in search to read it in again.",
+                confirmLabel: "Out of search",
+            },
+    );
+    if (!confirmed) return;
+    try {
+        const answer = await adminMutationRequest(adminCollectionFilesUrl(collection.id, fileName), {
+            method: "PATCH",
+            body: JSON.stringify({ includeInSearch }),
+        });
+        if (includeInSearch) {
+            // The job that reads the document back in is followed like one started by hand, so its progress
+            // and its end show in the collection's banner.
+            if (answer?.reindexJob) watchJob({ ...answer.reindexJob, collectionId: collection.id }, collection.displayName);
+            showToast(
+                answer?.reindexJob
+                    ? `${fileName} is being read back into search (job ${answer.reindexJob.id}).`
+                    : `${fileName} is in search again once it is indexed.`,
+                "success",
+            );
+        } else {
+            showToast(`${fileName} is out of search. The file itself stayed in the collection.`, "success");
+        }
+    } catch (error) {
+        showErrorToast(error, "The switch failed");
     } finally {
         await refreshSelectedCollectionAfterFileChange();
     }

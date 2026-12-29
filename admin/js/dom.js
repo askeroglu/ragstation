@@ -408,6 +408,7 @@ export function formatBytes(bytes) {
 export const VALIDATION_FIELD_LABELS = {
     displayName: "Name",
     description: "Description",
+    systemPrompt: "System prompt",
     sourceFolder: "Server folder",
     distanceMetric: "Distance metric",
     chunkSize: "Chunk size",
@@ -421,6 +422,8 @@ export const VALIDATION_FIELD_LABELS = {
     keywordWeight: "Keyword weight",
     neighbourPassages: "Neighbouring passages",
     neighbourWindow: "Chunks on each side",
+    mmr: "MMR diversity",
+    mmrLambda: "MMR lambda",
     ocr: "OCR",
     ocrLanguages: "OCR languages",
     jsonMapping: "JSON record mapping",
