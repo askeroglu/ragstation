@@ -15,7 +15,8 @@ data/*
 !data/sample
 graphify-out
 egitim
-docs
+docs/*
+!docs/openapi.yaml
 test
 *.log
 config/*.bak
