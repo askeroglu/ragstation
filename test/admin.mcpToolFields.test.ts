@@ -423,7 +423,7 @@ describe("the MCP test's fields follow the chosen tool", () => {
     const box = fieldBox("passageId");
     assert.deepEqual(box.children.map((node) => node.tagName), ["LABEL", "INPUT", "LABEL", "SELECT", "P", "P"],
       "the id field, the picker under it and the two notes");
-    assert.match(notesOfBox(box).join(" "), /Only the read-around tool takes it: run the search tool first/);
+    assert.match(notesOfBox(box).join(" "), /Run the search tool first, then pick one of its passages/);
 
     // A search fills the picker with what it returned, best first.
     chooseTool("ragstation_search");
@@ -438,6 +438,28 @@ describe("the MCP test's fields follow the chosen tool", () => {
     fireNode(picker, "change");
     assert.equal(controlOf("passageId").value, "id-notes.md", "choosing writes the id into the field");
     assert.match(notesOf("passageId"), /One of the passages of the last search\./);
+  });
+
+  it("keeps a passage id picked for one tool out of another tool's call", async () => {
+    TOOLS.push({
+      name: "ragstation_read_document_part", title: "Read part of a document",
+      inputSchema: { type: "object", properties: { file: { type: "string" }, passageId: { type: "string" } }, required: ["file"] },
+    });
+    try {
+      await connect();
+      chooseTool("ragstation_read_around");
+      typeInto("passageId", "id-1");
+      chooseTool("ragstation_read_document_part");
+      assert.equal(controlOf("passageId").value, "", "the part read's own field is empty");
+      typeInto("file", "notes.md");
+      fire("btnUseMcpCall", "click");
+      await settle();
+      assert.deepEqual(calls.at(-1), { name: "ragstation_read_document_part", arguments: { file: "notes.md" } });
+      chooseTool("ragstation_read_around");
+      assert.equal(controlOf("passageId").value, "id-1", "and the read-around still holds its own");
+    } finally {
+      TOOLS.pop();
+    }
   });
 
   it("gives an argument the panel has no control for a plain field, so it is never invisible", async () => {

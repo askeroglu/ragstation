@@ -196,10 +196,10 @@ describe("admin panel MCP test", () => {
     assert.ok(view.includes("mcp.passages = readablePassages(result?.structuredContent?.passages)"));
     assert.ok(view.includes("if (!result?.isError) rememberPassages(result);"), "a failed call leaves the last search's passages alone");
     assert.ok(view.includes("input.value = choice.value;"), "choosing a passage writes it into the field");
-    assert.ok(view.includes("mcp.values[field.name] = choice.value;"));
+    assert.ok(view.includes("mcp.values[key] = choice.value;"));
     assert.ok(view.includes("input.addEventListener(\"input\""), "and a pasted id is checked the same way");
     // The field is never taken away: a hand-typed id still reaches the call.
-    assert.ok(view.includes("mcpToolArguments(tool, mcp.values)"), "the call takes what the fields hold");
+    assert.ok(view.includes("mcpToolArguments(tool, callValues(tool))"), "the call takes what the fields hold");
     assert.ok(!view.includes("alert(") && !/useMcpCall\.disabled\s*=/.test(view), "nothing stops the call");
     // The warning names what the server does with such a value, in the panel's own words.
     assert.ok(view.includes("Not one of the passages of the last search"));
@@ -262,7 +262,7 @@ describe("admin panel MCP test", () => {
     // The page holds one container and no field of its own: a fixed question/k/passage field would be a field for a
     // tool that does not take it.
     assert.ok(!/id="useMcp(?:Question|K|PassageId|PassageNote|PassageChoice)"/.test(tab), "no field of the MCP test is fixed in the page");
-    assert.ok(view.includes("mcpToolArguments(tool, mcp.values)"), "what the drawn fields hold reaches the call");
+    assert.ok(view.includes("mcpToolArguments(tool, callValues(tool))"), "what the drawn fields hold reaches the call");
     assert.ok(tab.includes('id="useMcpSection" class="hidden'), "hidden until the keys are known to be manageable");
     assert.ok(useInApp.includes("renderMcpTest(canManageKeys())"), "shown only to those who manage access keys");
     assert.ok(view.includes("const mcpUrl = () => `${API.rag}/mcp`;"), "the address comes from the panel's API base, not a copy of the path");

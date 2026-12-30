@@ -37,6 +37,8 @@ COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
 COPY package.json LICENSE ./
 COPY admin ./admin
+# The API description the server answers GET /openapi.yaml with.
+COPY docs/openapi.yaml ./docs/openapi.yaml
 # Sample documents for the collection created on the first start. Outside data/, which is a bind mount.
 COPY data/sample ./samples
 

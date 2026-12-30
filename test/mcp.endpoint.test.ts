@@ -10,6 +10,7 @@ import { createApp } from "../src/app.js";
 import { createSqliteCollectionRegistry, type SqliteRegistry } from "../src/collections/sqliteRegistry.js";
 import type { RagCollection } from "../src/collections/types.js";
 import { config, type ResolvedConfig } from "../src/config.js";
+import { BuiltinEmbeddings } from "../src/embeddings/builtin.js";
 import { DEFAULT_BUILTIN_EMBEDDING_MODEL } from "../src/embeddings/models.js";
 import { jsonMetadataKey } from "../src/ingestion/jsonMapping.js";
 import type { RequestContext } from "../src/http/requestContext.js";
@@ -19,7 +20,7 @@ import { applySettings, effectiveSettings } from "../src/settings.js";
 import { MCP_TOOL_NAMES } from "../src/mcp/toolNames.js";
 import { MAX_READ_AROUND_CHUNKS, passageIdFor } from "../src/mcp/toolResults.js";
 import type { OperationalLogEvent } from "../src/observability/logger.js";
-import type { RetrievalResult, retrieveSources } from "../src/rag.js";
+import { retrieveSources, type RetrievalResult } from "../src/rag.js";
 import { RagQueryError } from "../src/rag.js";
 import { appVersion } from "../src/version.js";
 import { createMemoryVectorStoreAdapter } from "../src/vectorStores/memory.js";
@@ -43,6 +44,7 @@ const SEARCH = MCP_TOOL_NAMES.search;
 const LIST = MCP_TOOL_NAMES.list;
 const DOCUMENTS = MCP_TOOL_NAMES.documents;
 const READ_AROUND = MCP_TOOL_NAMES.readAround;
+const READ_PART = MCP_TOOL_NAMES.readPart;
 
 const builtinCollection = (displayName: string, description?: string) => ({
   displayName,
@@ -224,7 +226,7 @@ describe("the MCP endpoint", () => {
 
     const listed = await legacy("tools/list", {}, bearer, 2);
     const tools = listed.message.result.tools;
-    assert.deepEqual(tools.map((tool: any) => tool.name), [LIST, DOCUMENTS, SEARCH, READ_AROUND]);
+    assert.deepEqual(tools.map((tool: any) => tool.name), [LIST, DOCUMENTS, SEARCH, READ_AROUND, READ_PART]);
     for (const tool of tools) {
       assert.deepEqual(tool.annotations, { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
       assert.equal(tool.inputSchema.additionalProperties, false);
@@ -321,7 +323,7 @@ describe("the MCP endpoint", () => {
     assert.equal(discover.message.result.cacheScope, "private", "the answer depends on the key");
 
     const listed = await modern("tools/list", {}, bearer, 2);
-    assert.deepEqual(listed.message.result.tools.map((tool: any) => tool.name), [LIST, DOCUMENTS, SEARCH, READ_AROUND]);
+    assert.deepEqual(listed.message.result.tools.map((tool: any) => tool.name), [LIST, DOCUMENTS, SEARCH, READ_AROUND, READ_PART]);
 
     const called = await modern("tools/call", { name: SEARCH, arguments: { question: "leave", k: 2 } }, bearer, 3);
     assert.equal(called.status, 200);
@@ -444,6 +446,250 @@ describe("the MCP endpoint", () => {
         method: "POST", path: "/v1/rag/mcp", statusCode: 200, transport: "mcp", tool: READ_AROUND, accessKeyName: "Assistant",
       });
       assert.ok(!JSON.stringify(read).includes(projectRoot), "and the row itself carries no path");
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("reads a part of one document: the window in file order, joined, with the audit row of a retrieval", async () => {
+    const projectRoot = mkdtempSync(path.join(os.tmpdir(), "rag-mcp-read-part-"));
+    const uploadsDir = path.join(projectRoot, "data", "collections");
+    const chunks: FakeChunk[] = [];
+    try {
+      const store = fakeVectorStoreAdapter({ count: 12, chunks });
+      const { registry: reg } = await start({ projectRoot, uploadsDir }, store);
+      const { own, bearer } = await seed(reg);
+      const folder = path.join(uploadsDir, own.id);
+      mkdirSync(folder, { recursive: true });
+      writeFileSync(path.join(folder, "manual.pdf"), "x");
+      const stored = path.join(folder, "manual.pdf");
+      // Ten chunks of one page each; the positioning search hits chunk 5 (page 6), past the window 3-5.
+      for (let index = 0; index < 10; index += 1) {
+        chunks.push({ chunkIndex: index, sourcePath: stored, content: `text of page ${index + 1}`, metadata: { pageNumber: index + 1, pageEnd: index + 1 } });
+      }
+      retrieveOverride = async (options) => {
+        assert.equal(options.metadataFilter, undefined, "the positioning search is limited to the document only");
+        assert.equal(options.retrievalDistanceThreshold, Number.MAX_VALUE, "no threshold: the hit only positions the scan");
+        assert.equal(options.mmr, undefined, "the plainest search: no MMR");
+        assert.equal(options.rerank, undefined, "no reranker either");
+        return { distanceScoreThreshold: 1, sources: [{ content: "text of page 6", sourcePath: stored, pageNumber: 6, pageEnd: 6, chunkIndex: 5, distanceScore: 0.1 }] };
+      };
+
+      const called = await legacy("tools/call", { name: READ_PART, arguments: { file: "manual.pdf", pageStart: 3, pageEnd: 5 } }, bearer, 2);
+      assert.equal(called.status, 200);
+      assert.equal(called.message.result.isError, undefined, called.message.result.content?.[0]?.text);
+      assert.deepEqual(called.message.result.structuredContent, {
+        collectionId: own.id,
+        file: "manual.pdf",
+        content: "text of page 3\ntext of page 4\ntext of page 5",
+        location: "page 3",
+        endLocation: "page 5",
+      });
+      assert.ok(!JSON.stringify(called.message.result.structuredContent).includes(projectRoot), "no machine path reaches the model");
+
+      // The audit row of a retrieval, with the file and without a question.
+      const read = searchRows().find((row) => row.details?.tool === READ_PART);
+      assert.ok(read, "the read wrote its row");
+      assert.equal(read!.status, "succeeded");
+      assert.equal(read!.details?.question, undefined);
+      assert.deepEqual(read!.details?.files, ["manual.pdf"]);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("reads one page, and nothing of a document taken out of search", async () => {
+    const projectRoot = mkdtempSync(path.join(os.tmpdir(), "rag-mcp-read-part-hidden-"));
+    const uploadsDir = path.join(projectRoot, "data", "collections");
+    const chunks: FakeChunk[] = [];
+    try {
+      const store = fakeVectorStoreAdapter({ count: 3, chunks });
+      const { registry: reg } = await start({ projectRoot, uploadsDir }, store);
+      const { own, bearer } = await seed(reg);
+      const folder = path.join(uploadsDir, own.id);
+      mkdirSync(folder, { recursive: true });
+      writeFileSync(path.join(folder, "manual.pdf"), "x");
+      const stored = path.join(folder, "manual.pdf");
+      for (let index = 0; index < 3; index += 1) {
+        chunks.push({ chunkIndex: index, sourcePath: stored, content: `text of page ${index + 1}`, metadata: { pageNumber: index + 1 } });
+      }
+      retrieveOverride = async () => ({ distanceScoreThreshold: 1, sources: [{ content: "text of page 1", sourcePath: stored, chunkIndex: 0, distanceScore: 0.1 }] });
+      const args = { file: "manual.pdf", pageStart: 2, pageEnd: 2 };
+
+      const one = await legacy("tools/call", { name: READ_PART, arguments: args }, bearer);
+      assert.equal(one.message.result.isError, undefined, one.message.result.content?.[0]?.text);
+      assert.equal(one.message.result.structuredContent.content, "text of page 2");
+
+      // The switch holds even while the index still has the chunks.
+      await reg.hideDocument({ tenantId: tenantA.tenantId, collectionId: own.id, fileName: "manual.pdf", hiddenBy: "admin" });
+      const hidden = await legacy("tools/call", { name: READ_PART, arguments: args }, bearer);
+      assert.equal(hidden.message.result.structuredContent.content, "");
+      assert.match(hidden.message.result.structuredContent.note, /out of search/);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("reads on from a continuationPassageId, after verifying it against the document", async () => {
+    const projectRoot = mkdtempSync(path.join(os.tmpdir(), "rag-mcp-read-part-cont-"));
+    const uploadsDir = path.join(projectRoot, "data", "collections");
+    const chunks: FakeChunk[] = [];
+    try {
+      const store = fakeVectorStoreAdapter({ count: 12, chunks });
+      const { registry: reg } = await start({ projectRoot, uploadsDir }, store);
+      const { own, bearer } = await seed(reg);
+      const folder = path.join(uploadsDir, own.id);
+      mkdirSync(folder, { recursive: true });
+      writeFileSync(path.join(folder, "manual.pdf"), "x");
+      const stored = path.join(folder, "manual.pdf");
+      // Chunks large enough that the 20k budget holds only some of them.
+      for (let index = 0; index < 6; index += 1) {
+        chunks.push({ chunkIndex: index, sourcePath: stored, content: `page${index + 1}-` + "x".repeat(9000), metadata: { pageNumber: index + 1, pageEnd: index + 1 } });
+      }
+      retrieveOverride = async () => ({ distanceScoreThreshold: 1, sources: [{ content: "x", sourcePath: stored, pageNumber: 1, chunkIndex: 0, distanceScore: 0.1 }] });
+
+      const first = await legacy("tools/call", { name: READ_PART, arguments: { file: "manual.pdf" } }, bearer, 2);
+      const part = first.message.result.structuredContent;
+      assert.ok(part.continuationPassageId, "six 9k chunks do not fit one read: the first one continues");
+      assert.match(part.note, /continuationPassageId/);
+
+      const second = await legacy("tools/call", { name: READ_PART, arguments: { file: "manual.pdf", passageId: part.continuationPassageId } }, bearer, 3);
+      assert.equal(second.message.result.isError, undefined, second.message.result.content?.[0]?.text);
+      const next = second.message.result.structuredContent;
+      assert.ok(next.content.length > 0, "the continuation reads on");
+      assert.ok(!next.content.startsWith(part.content.slice(0, 200)), "and it is not the first page again");
+
+      // Another document's name with the same id: refused, nothing read.
+      writeFileSync(path.join(folder, "other.pdf"), "x");
+      const wrong = await legacy("tools/call", { name: READ_PART, arguments: { file: "other.pdf", passageId: part.continuationPassageId } }, bearer, 4);
+      assert.equal(wrong.message.result.isError, true);
+      assert.match(wrong.message.result.content[0].text, /^PASSAGE_NOT_FOUND: /);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  // The real search, on the in-memory store: a source's path is the public one, not the stored one the read matches by.
+  for (const root of ["this server's own", "another"]) {
+    it(`reads a document through the real search, indexed under ${root} root`, async (t) => {
+      t.mock.method(BuiltinEmbeddings.prototype, "embedQuery", async () => [1, 0]);
+      const projectRoot = mkdtempSync(path.join(os.tmpdir(), "rag-mcp-read-part-real-"));
+      const uploadsDir = path.join(projectRoot, "data", "collections");
+      try {
+        const store = createMemoryVectorStoreAdapter();
+        const { registry: reg } = await start({ projectRoot, uploadsDir }, store);
+        const { own, bearer } = await seed(reg);
+        const folder = path.join(uploadsDir, own.id);
+        mkdirSync(folder, { recursive: true });
+        writeFileSync(path.join(folder, "manual.pdf"), "x");
+        const stored = root === "another" ? `/app/data/collections/${own.id}/manual.pdf` : path.join(folder, "manual.pdf");
+        await store.createCollection({ name: "phys_own", distanceMetric: "cosine", timeoutMs: 1000 } as never);
+        await store.vectorStore("phys_own", {
+          embedDocuments: async (texts: string[]) => texts.map(() => [1, 0]),
+          embedQuery: async () => [1, 0],
+        }).addDocuments([1, 2].map((page) => new Document({
+          pageContent: `text of page ${page}`,
+          metadata: { sourcePath: stored, chunkIndex: page - 1, pageNumber: page },
+        })), { ids: ["a", "b"] });
+        retrieveOverride = (options) => retrieveSources("manual", options);
+
+        const called = await legacy("tools/call", { name: READ_PART, arguments: { file: "manual.pdf" } }, bearer, 2);
+        assert.equal(called.message.result.isError, undefined, called.message.result.content?.[0]?.text);
+        assert.equal(called.message.result.structuredContent.content, "text of page 1\ntext of page 2");
+      } finally {
+        rmSync(projectRoot, { recursive: true, force: true });
+      }
+    });
+  }
+
+  it("reads table rows and JSON records through the tool, each row and record kept", async () => {
+    const projectRoot = mkdtempSync(path.join(os.tmpdir(), "rag-mcp-read-part-rows-"));
+    const uploadsDir = path.join(projectRoot, "data", "collections");
+    const chunks: FakeChunk[] = [];
+    try {
+      const { registry: reg } = await start({ projectRoot, uploadsDir }, fakeVectorStoreAdapter({ count: 4, chunks }));
+      const { own, bearer } = await seed(reg);
+      const folder = path.join(uploadsDir, own.id);
+      mkdirSync(folder, { recursive: true });
+      const files = ["offices.csv", "tickets.json"].map((name) => {
+        writeFileSync(path.join(folder, name), "x");
+        return path.join(folder, name);
+      });
+      chunks.push(
+        { chunkIndex: 0, sourcePath: files[0]!, content: "city: Izmir", metadata: { rowStart: 1, rowEnd: 1 } },
+        { chunkIndex: 1, sourcePath: files[0]!, content: "city: Izmir", metadata: { rowStart: 2, rowEnd: 2 } },
+        { chunkIndex: 2, sourcePath: files[1]!, content: "status: closed", metadata: { recordId: "1" } },
+        { chunkIndex: 3, sourcePath: files[1]!, content: "status: closed", metadata: { recordId: "2" } },
+      );
+      for (const [at, expected] of [[0, "city: Izmir\ncity: Izmir"], [1, "status: closed\nstatus: closed"]] as const) {
+        retrieveOverride = async () => ({ distanceScoreThreshold: 1, sources: [{ content: "x", sourcePath: files[at]!, chunkIndex: at * 2 + 1, distanceScore: 0.1 }] });
+        const called = await legacy("tools/call", { name: READ_PART, arguments: { file: path.basename(files[at]!) } }, bearer, at + 2);
+        assert.equal(called.message.result.structuredContent.content, expected);
+      }
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("answers the empty part when nothing of the document is in the window", async () => {
+    const projectRoot = mkdtempSync(path.join(os.tmpdir(), "rag-mcp-read-part-empty-"));
+    const uploadsDir = path.join(projectRoot, "data", "collections");
+    const chunks: FakeChunk[] = [];
+    try {
+      const { registry: reg } = await start({ projectRoot, uploadsDir }, fakeVectorStoreAdapter({ count: 1, chunks }));
+      const { own, bearer } = await seed(reg);
+      const folder = path.join(uploadsDir, own.id);
+      mkdirSync(folder, { recursive: true });
+      writeFileSync(path.join(folder, "manual.pdf"), "x");
+      const stored = path.join(folder, "manual.pdf");
+      chunks.push({ chunkIndex: 0, sourcePath: stored, content: "text of page 1", metadata: { pageNumber: 1 } });
+      retrieveOverride = async () => ({ distanceScoreThreshold: 1, sources: [{ content: "text of page 1", sourcePath: stored, chunkIndex: 0, distanceScore: 0.1 }] });
+
+      const called = await legacy("tools/call", { name: READ_PART, arguments: { file: "manual.pdf", pageStart: 40, pageEnd: 45 } }, bearer, 2);
+      assert.equal(called.message.result.isError, undefined, "an empty part is an answer, not an error");
+      assert.equal(called.message.result.structuredContent.content, "");
+      assert.match(called.message.result.structuredContent.note, /No passage of this document is in that part/);
+
+      // A document with nothing in the index is an answer too.
+      retrieveOverride = async () => ({ distanceScoreThreshold: 1, sources: [] });
+      const unindexed = await legacy("tools/call", { name: READ_PART, arguments: { file: "manual.pdf" } }, bearer, 3);
+      assert.equal(unindexed.message.result.isError, undefined);
+      assert.match(unindexed.message.result.structuredContent.note, /Nothing of this document is in the index/);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("validates the read-part arguments and refuses folders and unknown documents", async () => {
+    const projectRoot = mkdtempSync(path.join(os.tmpdir(), "rag-mcp-read-part-valid-"));
+    const uploadsDir = path.join(projectRoot, "data", "collections");
+    try {
+      const { registry: reg } = await start({ projectRoot, uploadsDir });
+      const { own, bearer } = await seed(reg);
+      const folder = path.join(uploadsDir, own.id);
+      mkdirSync(folder, { recursive: true });
+      writeFileSync(path.join(folder, "manual.pdf"), "x");
+
+      for (const args of [
+        {},
+        { file: "manual.pdf", pageStart: 5, pageEnd: 3 },
+        { file: "manual.pdf", pageStart: 0 },
+        { file: "manual.pdf", collectionId: "no-collection-to-choose" },
+        { file: 42 },
+      ]) {
+        const called = await legacy("tools/call", { name: READ_PART, arguments: args }, bearer);
+        assert.equal(called.message.result.isError, true, JSON.stringify(args));
+        assert.match(called.message.result.content[0].text, /Input validation error/, JSON.stringify(args));
+      }
+
+      const folderCall = await legacy("tools/call", { name: READ_PART, arguments: { file: "policies/" } }, bearer);
+      assert.equal(folderCall.message.result.isError, true);
+      assert.match(folderCall.message.result.content[0].text, /^INVALID_REQUEST_BODY: .*name the document itself in `file`, not a folder/);
+
+      const unknown = await legacy("tools/call", { name: READ_PART, arguments: { file: "missing.pdf" } }, bearer);
+      assert.equal(unknown.message.result.isError, true);
+      assert.match(unknown.message.result.content[0].text, /SEARCH_FILES_NOT_FOUND: /);
+      assert.equal(searches.length, 0, "nothing was searched for the refused calls");
     } finally {
       rmSync(projectRoot, { recursive: true, force: true });
     }
@@ -1387,9 +1633,9 @@ describe("the MCP endpoint", () => {
         { chunkIndex: 5, sourcePath, content: "The year after." },
       );
 
-      // 1. The tool list: the four tools, as any client sees them.
+      // 1. The tool list: the five tools, as any client sees them.
       const listed = await legacy("tools/list", {}, bearer, 1);
-      assert.deepEqual(listed.message.result.tools.map((tool: any) => tool.name), [LIST, DOCUMENTS, SEARCH, READ_AROUND]);
+      assert.deepEqual(listed.message.result.tools.map((tool: any) => tool.name), [LIST, DOCUMENTS, SEARCH, READ_AROUND, READ_PART]);
 
       // 2. The key's collection.
       const collections = await legacy("tools/call", { name: LIST, arguments: {} }, bearer, 2);
