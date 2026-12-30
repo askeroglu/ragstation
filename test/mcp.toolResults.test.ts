@@ -10,7 +10,7 @@ import { BuiltinEmbeddings } from "../src/embeddings/builtin.js";
 import { DEFAULT_BUILTIN_EMBEDDING_MODEL } from "../src/embeddings/models.js";
 import { config, MAX_RETRIEVAL_K, type ResolvedConfig } from "../src/config.js";
 import { HttpError } from "../src/http/errors.js";
-import { MAX_CURSOR_CHARS, MAX_FILE_NAME_CHARS, MAX_LISTED_DOCUMENTS, MAX_PASSAGE_ID_CHARS, MAX_PASSAGE_RANGE_CHUNKS, MAX_READ_AROUND_CHUNKS, chunkInPartWindow, collectionFilePrefixes, collectionSummary, documentFileName, documentsResultForModel, parsePassageId, passageIdFor, quotedAdminText, readAroundForModel, readDocumentPartForModel, searchResultForModel, toolError, verifyContinuationPassage, type DocumentPartWindow } from "../src/mcp/toolResults.js";
+import { MAX_CURSOR_CHARS, MAX_FILE_NAME_CHARS, MAX_LISTED_DOCUMENTS, MAX_PASSAGE_ID_CHARS, MAX_PASSAGE_RANGE_CHUNKS, MAX_READ_AROUND_CHUNKS, MAX_SECTION_SCAN_CHUNKS, chunkInPartWindow, collectionFilePrefixes, collectionSummary, documentFileName, documentsResultForModel, parsePassageId, passageIdFor, quotedAdminText, readAroundForModel, readDocumentPartForModel, searchResultForModel, toolError, verifyContinuationPassage, type DocumentPartWindow } from "../src/mcp/toolResults.js";
 import { buildNeighbourContext, NEIGHBOUR_WINDOW_MAX, neighbourChunkIndexes } from "../src/neighbours.js";
 import { RagQueryError, retrieveSources, type RetrievalResult } from "../src/rag.js";
 import { fakeVectorStoreAdapter } from "./helpers/fakeVectorStore.js";
@@ -715,6 +715,54 @@ describe("readDocumentPartForModel", () => {
       anchor: 1, fetchChunks: fetcher(sectioned),
     });
     assert.equal(outcome.content, "install-1\ninstall-2");
+  });
+
+  it("reads the first place of a repeated section path, says so, and says nothing of it on a continuation that ends", async () => {
+    const repeated = ["Setup", "Setup", "Usage", "Setup"].map((section, index) =>
+      partChunk(index, manual, `${section}-${index}`, { section }));
+    const part = await read(repeated, { window: { section: "Setup" }, anchor: 3 });
+    assert.equal(part.content, "Setup-0\nSetup-1");
+    assert.match(part.note!, /first place found under that heading path/);
+    const next = await read(repeated, { window: { section: "Setup" }, anchor: 1, after: 1 });
+    assert.equal(next.content, "", "the read does not jump on into the second place");
+    assert.equal((await read(repeated, { window: { section: "Usage" } })).content, "Usage-2");
+  });
+
+  it("looks a bounded way for a section in one call, holds it to 20 reads and more, and goes on from there", async () => {
+    const chunks = Array.from({ length: MAX_SECTION_SCAN_CHUNKS * 2 + 10 }, (_, index) =>
+      partChunk(index, manual, `p${index}`, { section: index === MAX_SECTION_SCAN_CHUNKS * 2 + 5 ? "Last" : "Body" }));
+    const byIndex = new Map(chunks.map((doc) => [doc.metadata.chunkIndex as number, doc]));
+    let after: number | undefined;
+    let calls = 0;
+    for (;;) {
+      let reads = 0;
+      const part = await readDocumentPartForModel({
+        ...readInput, window: { section: "Last" }, after,
+        fetchChunks: async (indexes) => { reads += 1; return indexes.flatMap((index) => byIndex.get(index) ?? []); },
+      });
+      calls += 1;
+      assert.ok(reads <= MAX_SECTION_SCAN_CHUNKS / 200 + 8, `${reads} reads in one call`);
+      if (part.content !== "") {
+        assert.equal(part.content, `p${MAX_SECTION_SCAN_CHUNKS * 2 + 5}`);
+        break;
+      }
+      assert.match(part.note!, /not found in the passages looked through so far/);
+      const passage = parsePassageId(part.continuationPassageId!)!;
+      assert.equal(verifyContinuationPassage([byIndex.get(passage.start)!], passage,
+        { document: { name: "manual.pdf", sourcePath: manual }, folder: path.dirname(manual), listed: ["manual.pdf"] }), manual);
+      after = passage.end;
+      assert.ok(calls < 5, "the search goes forward");
+    }
+    assert.equal(calls, 3);
+  });
+
+  it("applies a section and pages together", async () => {
+    const chunks = [1, 2, 3, 4].map((page) => partChunk(page - 1, manual, `page-${page}`, { pageNumber: page, section: page < 3 ? "A" : "B" }));
+    assert.equal((await read(chunks, { window: { section: "B", pageStart: 4 } })).content, "page-4");
+    assert.equal((await read(chunks, { window: { section: "A", pageStart: 2, pageEnd: 4 } })).content, "page-2");
+    const none = await read(chunks, { window: { section: "B", pageEnd: 2 } });
+    assert.equal(none.content, "");
+    assert.match(none.note!, /No passage of this document is in that part/);
   });
 
   it("stops at the file's boundary in both directions, whatever the indexes hold beyond it", async () => {

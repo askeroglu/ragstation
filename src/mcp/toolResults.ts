@@ -613,6 +613,11 @@ export const MAX_READ_PART_CHUNKS = 48;
 
 /** How many chunks one step of the search for a section loads, and how many probes one step of a bisection does. */
 const SECTION_SCAN_CHUNKS = 200;
+/**
+ * The most chunks one call looks through for a section's start (20 database reads). A section further on, or one
+ * the file does not have in a longer file than this, is answered with where the search stopped, to go on from.
+ */
+export const MAX_SECTION_SCAN_CHUNKS = 4_000;
 const BISECT_PROBES = 16;
 /** Further past any chunk of a file than a file can reach: an index there is missing or another file's. */
 const PAST_ANY_FILE = 2 ** 22;
@@ -730,8 +735,12 @@ export async function readDocumentPartForModel(input: {
     return low;
   };
 
-  /** Where the part starts: the first chunk of the file that is in the window, or an index that holds none. */
-  const partStart = async (): Promise<number> => {
+  /**
+   * Where the part starts, at `atLeast` or later: the first chunk of the file that is in the window, or an index
+   * that holds none. A section is looked for chunk by chunk, so no further than MAX_SECTION_SCAN_CHUNKS in one
+   * call: `searched` is then the last chunk looked at, for the next call to go on after.
+   */
+  const partStart = async (atLeast: number): Promise<{ from: number; searched?: { index: number; doc: Document } }> => {
     let index = await bisect(0, input.anchor, (at) => ofFile(at) !== undefined);
     const { pageStart, pageEnd, section } = window;
     if (pageStart !== undefined) {
@@ -740,12 +749,20 @@ export async function readDocumentPartForModel(input: {
         return doc === undefined || (lastPageOf(doc) ?? 0) >= pageStart;
       });
     }
-    if (section === undefined) return index;
-    for (;; index += 1) {
-      if (!loaded.has(index)) await load(range(index, index + SECTION_SCAN_CHUNKS - 1));
-      const doc = ofFile(index);
-      if (!doc || chunkInPartWindow(doc, window)) return index;
-      if (pageEnd !== undefined && (doc.metadata.pageNumber as number) > pageEnd) return index;
+    index = Math.max(index, atLeast);
+    if (section === undefined) return { from: index };
+    const limit = index + MAX_SECTION_SCAN_CHUNKS;
+    for (;;) {
+      const batch = range(index, Math.min(index + SECTION_SCAN_CHUNKS, limit) - 1);
+      await load(batch);
+      for (; index <= batch[batch.length - 1]!; index += 1) {
+        const doc = ofFile(index);
+        if (!doc || chunkInPartWindow(doc, window)) return { from: index };
+        if (pageEnd !== undefined && (doc.metadata.pageNumber as number) > pageEnd) return { from: index };
+      }
+      if (index >= limit) return { from: index, searched: { index: index - 1, doc: ofFile(index - 1)! } };
+      // What was looked through and passed over is not kept: a long file is not held in memory.
+      for (const passed of batch) loaded.delete(passed);
     }
   };
 
@@ -754,14 +771,22 @@ export async function readDocumentPartForModel(input: {
     return doc && chunkInPartWindow(doc, window) ? doc : undefined;
   };
 
-  let from: number;
-  if (input.after === undefined) {
-    from = await partStart();
-  } else {
-    await load([input.after]);
-    // A continuation inside the part reads on; one from a passage before the part starts at the part.
-    from = belongs(input.after) ? input.after + 1 : Math.max(await partStart(), input.after + 1);
+  const head = { collectionId: input.collection.id, file: input.file };
+  if (input.after !== undefined) await load([input.after]);
+  // A continuation inside the part reads on; one from a passage before the part looks for the part after it.
+  const start = input.after !== undefined && belongs(input.after)
+    ? { from: input.after + 1 }
+    : await partStart(input.after === undefined ? 0 : input.after + 1);
+  if (start.searched) {
+    const { index, doc } = start.searched;
+    return {
+      ...head,
+      content: "",
+      continuationPassageId: passageIdFor(index, index, doc.pageContent),
+      note: "The section was not found in the passages looked through so far, and the document goes on. Pass continuationPassageId back as `passageId`, with the same `section` and pages, to look further; or check the heading path against the `location` of a search result.",
+    };
   }
+  const from = start.from;
 
   const kept: Array<{ index: number; doc: Document }> = [];
   let used = 0;
@@ -778,7 +803,6 @@ export async function readDocumentPartForModel(input: {
     used += doc.pageContent.length;
   }
 
-  const head = { collectionId: input.collection.id, file: input.file };
   if (kept.length === 0) {
     const windowed = window.pageStart !== undefined || window.pageEnd !== undefined || window.section !== undefined;
     const note = input.after !== undefined
@@ -806,6 +830,9 @@ export async function readDocumentPartForModel(input: {
   const notes: string[] = [];
   if (!partEnded) {
     notes.push("The part continues past what one read can hold; pass continuationPassageId back as `passageId`, with the same `pageStart`, `pageEnd` and `section`, to read on.");
+  } else if (window.section !== undefined) {
+    // Whether the file repeats the heading path further on is not looked for: that would read the whole file.
+    notes.push("This is the first place found under that heading path. A document that repeats the path has further ones, which are not in this answer: search for what they say and read around the passage found.");
   }
 
   return {
@@ -931,6 +958,8 @@ const TOOL_ERROR_TEXT_BY_TOOL: Partial<Record<ToolSubject, Record<string, string
     COLLECTION_INDEXING: "The collection is being indexed for the first time and has no passages to read around yet.",
   },
   "part read": {
+    // The one argument the schema cannot check: `file` naming a folder.
+    INVALID_REQUEST_BODY: "This tool reads one document: name the document itself in `file`, not a folder.",
     COLLECTION_NOT_FOUND: "This access key cannot read that collection's documents, or it does not exist.",
     COLLECTION_FORBIDDEN: "This access key cannot read that collection's documents, or it does not exist.",
     COLLECTION_NOT_READY: "The collection has no index yet, so nothing of it can be read. Its owner must add documents and index it.",

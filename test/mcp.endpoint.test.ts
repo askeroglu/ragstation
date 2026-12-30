@@ -10,6 +10,7 @@ import { createApp } from "../src/app.js";
 import { createSqliteCollectionRegistry, type SqliteRegistry } from "../src/collections/sqliteRegistry.js";
 import type { RagCollection } from "../src/collections/types.js";
 import { config, type ResolvedConfig } from "../src/config.js";
+import { BuiltinEmbeddings } from "../src/embeddings/builtin.js";
 import { DEFAULT_BUILTIN_EMBEDDING_MODEL } from "../src/embeddings/models.js";
 import { jsonMetadataKey } from "../src/ingestion/jsonMapping.js";
 import type { RequestContext } from "../src/http/requestContext.js";
@@ -19,7 +20,7 @@ import { applySettings, effectiveSettings } from "../src/settings.js";
 import { MCP_TOOL_NAMES } from "../src/mcp/toolNames.js";
 import { MAX_READ_AROUND_CHUNKS, passageIdFor } from "../src/mcp/toolResults.js";
 import type { OperationalLogEvent } from "../src/observability/logger.js";
-import type { RetrievalResult, retrieveSources } from "../src/rag.js";
+import { retrieveSources, type RetrievalResult } from "../src/rag.js";
 import { RagQueryError } from "../src/rag.js";
 import { appVersion } from "../src/version.js";
 import { createMemoryVectorStoreAdapter } from "../src/vectorStores/memory.js";
@@ -568,6 +569,68 @@ describe("the MCP endpoint", () => {
     }
   });
 
+  // The real search, on the in-memory store: a source's path is the public one, not the stored one the read matches by.
+  for (const root of ["this server's own", "another"]) {
+    it(`reads a document through the real search, indexed under ${root} root`, async (t) => {
+      t.mock.method(BuiltinEmbeddings.prototype, "embedQuery", async () => [1, 0]);
+      const projectRoot = mkdtempSync(path.join(os.tmpdir(), "rag-mcp-read-part-real-"));
+      const uploadsDir = path.join(projectRoot, "data", "collections");
+      try {
+        const store = createMemoryVectorStoreAdapter();
+        const { registry: reg } = await start({ projectRoot, uploadsDir }, store);
+        const { own, bearer } = await seed(reg);
+        const folder = path.join(uploadsDir, own.id);
+        mkdirSync(folder, { recursive: true });
+        writeFileSync(path.join(folder, "manual.pdf"), "x");
+        const stored = root === "another" ? `/app/data/collections/${own.id}/manual.pdf` : path.join(folder, "manual.pdf");
+        await store.createCollection({ name: "phys_own", distanceMetric: "cosine", timeoutMs: 1000 } as never);
+        await store.vectorStore("phys_own", {
+          embedDocuments: async (texts: string[]) => texts.map(() => [1, 0]),
+          embedQuery: async () => [1, 0],
+        }).addDocuments([1, 2].map((page) => new Document({
+          pageContent: `text of page ${page}`,
+          metadata: { sourcePath: stored, chunkIndex: page - 1, pageNumber: page },
+        })), { ids: ["a", "b"] });
+        retrieveOverride = (options) => retrieveSources("manual", options);
+
+        const called = await legacy("tools/call", { name: READ_PART, arguments: { file: "manual.pdf" } }, bearer, 2);
+        assert.equal(called.message.result.isError, undefined, called.message.result.content?.[0]?.text);
+        assert.equal(called.message.result.structuredContent.content, "text of page 1\ntext of page 2");
+      } finally {
+        rmSync(projectRoot, { recursive: true, force: true });
+      }
+    });
+  }
+
+  it("reads table rows and JSON records through the tool, each row and record kept", async () => {
+    const projectRoot = mkdtempSync(path.join(os.tmpdir(), "rag-mcp-read-part-rows-"));
+    const uploadsDir = path.join(projectRoot, "data", "collections");
+    const chunks: FakeChunk[] = [];
+    try {
+      const { registry: reg } = await start({ projectRoot, uploadsDir }, fakeVectorStoreAdapter({ count: 4, chunks }));
+      const { own, bearer } = await seed(reg);
+      const folder = path.join(uploadsDir, own.id);
+      mkdirSync(folder, { recursive: true });
+      const files = ["offices.csv", "tickets.json"].map((name) => {
+        writeFileSync(path.join(folder, name), "x");
+        return path.join(folder, name);
+      });
+      chunks.push(
+        { chunkIndex: 0, sourcePath: files[0]!, content: "city: Izmir", metadata: { rowStart: 1, rowEnd: 1 } },
+        { chunkIndex: 1, sourcePath: files[0]!, content: "city: Izmir", metadata: { rowStart: 2, rowEnd: 2 } },
+        { chunkIndex: 2, sourcePath: files[1]!, content: "status: closed", metadata: { recordId: "1" } },
+        { chunkIndex: 3, sourcePath: files[1]!, content: "status: closed", metadata: { recordId: "2" } },
+      );
+      for (const [at, expected] of [[0, "city: Izmir\ncity: Izmir"], [1, "status: closed\nstatus: closed"]] as const) {
+        retrieveOverride = async () => ({ distanceScoreThreshold: 1, sources: [{ content: "x", sourcePath: files[at]!, chunkIndex: at * 2 + 1, distanceScore: 0.1 }] });
+        const called = await legacy("tools/call", { name: READ_PART, arguments: { file: path.basename(files[at]!) } }, bearer, at + 2);
+        assert.equal(called.message.result.structuredContent.content, expected);
+      }
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
   it("answers the empty part when nothing of the document is in the window", async () => {
     const projectRoot = mkdtempSync(path.join(os.tmpdir(), "rag-mcp-read-part-empty-"));
     const uploadsDir = path.join(projectRoot, "data", "collections");
@@ -621,7 +684,7 @@ describe("the MCP endpoint", () => {
 
       const folderCall = await legacy("tools/call", { name: READ_PART, arguments: { file: "policies/" } }, bearer);
       assert.equal(folderCall.message.result.isError, true);
-      assert.match(folderCall.message.result.content[0].text, /INVALID_REQUEST_BODY: /);
+      assert.match(folderCall.message.result.content[0].text, /^INVALID_REQUEST_BODY: .*name the document itself in `file`, not a folder/);
 
       const unknown = await legacy("tools/call", { name: READ_PART, arguments: { file: "missing.pdf" } }, bearer);
       assert.equal(unknown.message.result.isError, true);
