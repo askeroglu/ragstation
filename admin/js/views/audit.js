@@ -1,6 +1,6 @@
 import { adminAuditLogUrl, apiRequest, normalizeError } from "../api.js";
 import { switchView } from "../dashboard.js";
-import { appendChildren, clearNode, createBadge, createEl, formatDateTime, getStatusColor, isRecord, renderApiErrorContent, shortId, stringifyForDisplay } from "../dom.js";
+import { appendChildren, clearNode, createBadge, createCopyButton, createEl, createRelativeTime, formatDateTime, getStatusColor, isRecord, renderApiErrorContent, shortId, stringifyForDisplay } from "../dom.js";
 import { capitalizeWord } from "../serverInfo.js";
 import { API, AUDIT_LOG_LIMIT, elements, loadTokens, state } from "../state.js";
 import { collectionNameById } from "./collections.js";
@@ -627,12 +627,39 @@ export function formatAuditCollection(record) {
     return name ? `${name} (${record.collectionId})` : record.collectionId;
 }
 
-export function formatAuditCorrelation(record) {
-    const parts = [];
-    if (record?.requestId) parts.push(`Request ${shortId(record.requestId)}`);
-    if (record?.jobId) parts.push(`Job ${shortId(record.jobId)}`);
-    if (record?.physicalCollection) parts.push(`Index ${shortId(record.physicalCollection)}`);
-    return parts.length > 0 ? parts.join(", ") : "-";
+/**
+ * The correlations of the row as elements one can act on. An id is shown shortened with the full one a hover away,
+ * its Copy button copies the full id — copying is what one does with an id, to grep a log or to open the job
+ * by its route — and the job id is a link to the job itself, the jump one makes when a log row says a re-index
+ * wrote this retrieval's index. Ids the row does not carry do not render at all.
+ */
+function createAuditCorrelationContent(record) {
+    const wrapper = createEl("div", "space-y-1");
+    const entries = [
+        record?.requestId ? { label: "Request", id: record.requestId, job: false } : null,
+        record?.jobId ? { label: "Job", id: record.jobId, job: true } : null,
+        record?.physicalCollection ? { label: "Index", id: record.physicalCollection, job: false } : null,
+    ].filter(Boolean);
+    if (entries.length === 0) {
+        appendChildren(wrapper, [createEl("span", "text-slate-500", "-")]);
+        return wrapper;
+    }
+    entries.forEach((entry) => {
+        const line = createEl("div", "flex flex-wrap items-center gap-1.5");
+        if (entry.job) {
+            const link = createEl("a", "font-medium text-indigo-600 hover:text-indigo-800", `Job ${shortId(entry.id)}`);
+            link.href = `#/jobs/${encodeURIComponent(entry.id)}`;
+            link.title = `Open job ${entry.id}`;
+            line.appendChild(link);
+        } else {
+            const text = createEl("span", "break-all-words", `${entry.label} ${shortId(entry.id)}`);
+            text.title = entry.id;
+            line.appendChild(text);
+        }
+        line.appendChild(createCopyButton(entry.id, `${entry.label.toLowerCase()} id`));
+        wrapper.appendChild(line);
+    });
+    return wrapper;
 }
 
 function auditText(value) {
@@ -733,7 +760,11 @@ export function createAuditLogRow(record) {
 
     const timeCell = createEl("td", "px-4 py-4 align-top");
     timeCell.appendChild(createEl("div", "font-medium text-slate-700", formatDateTime(record?.timestamp)));
-    timeCell.appendChild(createEl("div", "mt-1 text-xs text-slate-500", record?.timestamp || "-"));
+    // The title is the stored ISO timestamp (UTC, milliseconds), which this line used to print: the value
+    // one compares with a server log.
+    const age = createRelativeTime("div", "mt-1 text-xs text-slate-500", record?.timestamp);
+    if (record?.timestamp) age.title = record.timestamp;
+    timeCell.appendChild(age);
     cells.push(timeCell);
 
     const collectionCell = createEl("td", "px-4 py-4 align-top");
@@ -773,7 +804,7 @@ export function createAuditLogRow(record) {
     cells.push(statusCell);
 
     const correlationCell = createEl("td", "px-4 py-4 align-top text-xs text-slate-600");
-    correlationCell.appendChild(createEl("div", "break-all-words", formatAuditCorrelation(record)));
+    correlationCell.appendChild(createAuditCorrelationContent(record));
     cells.push(correlationCell);
 
     const errorCell = createEl("td", "px-4 py-4 align-top text-xs text-slate-700");

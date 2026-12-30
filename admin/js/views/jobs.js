@@ -1,7 +1,7 @@
 import { adminJobDeleteUrl, adminJobUrl, adminJobsBulkDeleteUrl, adminJobsListUrl, adminMutationRequest, apiRequest, normalizeError } from "../api.js";
 import { canAdminAction } from "../auth.js";
 import { confirmDialog } from "../dialog.js";
-import { appendText, clearNode, createBadge, createButton, createEl, formatCount, formatDateTime, formatTime, getStatusColor, renderErrorBox, setButtonLoading, shortId, showErrorToast, showToast } from "../dom.js";
+import { appendText, clearNode, createBadge, createButton, createCopyButton, createEl, createRelativeTime, formatCount, formatDateTime, formatDurationSeconds, formatTime, getStatusColor, renderErrorBox, setButtonLoading, shortId, showErrorToast, showToast } from "../dom.js";
 import { formatJobCounts, watchJob } from "../jobWatch.js";
 import { recordRoute } from "../router.js";
 import { API, JOB_LIST_LIMIT, elements, state } from "../state.js";
@@ -61,6 +61,13 @@ export function jobChangeFileGroups(job) {
             return { label, names, more: Math.max(0, total - names.length) };
         })
         .filter((group) => group.names.length > 0 || group.more > 0);
+}
+
+/** How long a finished job ran, as text; null while it runs, or when its two timestamps cannot say. */
+export function jobDurationText(job) {
+    if (!job?.startedAt || !job.finishedAt) return null;
+    const seconds = (new Date(job.finishedAt).getTime() - new Date(job.startedAt).getTime()) / 1000;
+    return seconds >= 0 ? formatDurationSeconds(seconds) : null;
 }
 
 /** What a running job is doing right now, as the server reports it ("Embedding chunks (296 of 481) · 61%"); null otherwise. */
@@ -447,7 +454,10 @@ export function renderJobs() {
         const idNode = createEl("span", "whitespace-nowrap font-mono text-slate-700");
         idNode.title = job.id;
         appendText(idNode, shortId(job.id));
-        appendCell(row, "", idNode);
+        const idCell = createEl("span", "inline-flex items-center gap-1.5 whitespace-nowrap");
+        idCell.appendChild(idNode);
+        idCell.appendChild(createCopyButton(job.id, "job id"));
+        appendCell(row, "", idCell);
 
         const collectionNode = createEl("div", "space-y-1");
         collectionNode.appendChild(createEl("div", "font-semibold text-slate-700 break-all-words", job.collectionDisplayName || "-"));
@@ -481,10 +491,15 @@ export function renderJobs() {
         appendCell(row, "", counts);
 
         const times = createEl("div", "space-y-1 text-slate-600");
-        times.appendChild(createEl("div", "", `Created: ${formatDateTime(job.createdAt)}`));
-        times.appendChild(createEl("div", "", `Started: ${formatDateTime(job.startedAt)}`));
-        times.appendChild(createEl("div", "", `Updated: ${formatDateTime(job.updatedAt)}`));
-        times.appendChild(createEl("div", "", `Finished: ${formatDateTime(job.finishedAt)}`));
+        // At a glance the age is what one scans for ("finished 3 min ago"); the exact timestamp stays a hover
+        // away, and the duration — the answer the four timestamps never gave directly — is computed.
+        const timeLine = (label, value) => createRelativeTime("div", "", value, { prefix: `${label}: ` });
+        times.appendChild(timeLine("Created", job.createdAt));
+        times.appendChild(timeLine("Started", job.startedAt));
+        times.appendChild(timeLine("Updated", job.updatedAt));
+        times.appendChild(timeLine("Finished", job.finishedAt));
+        const duration = jobDurationText(job);
+        if (duration) times.appendChild(createEl("div", "font-medium", `Duration: ${duration}`));
         appendCell(row, "", times);
 
         appendCell(row, "max-w-xs break-all-words text-rose-600", job.error || "-");
@@ -570,6 +585,7 @@ export function renderJobDetail() {
     elements.jobDetailSummary.textContent = [
         job.startedAt ? `Started ${formatDateTime(job.startedAt)}` : `Created ${formatDateTime(job.createdAt)}`,
         job.finishedAt ? `finished ${formatDateTime(job.finishedAt)}` : null,
+        jobDurationText(job) ? `took ${jobDurationText(job)}` : null,
         counts || null,
         jobProgressText(job),
         job.queuePosition ? `Queue position ${job.queuePosition}: ${job.progress?.message ?? "waiting for a free index slot"}` : null,

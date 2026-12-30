@@ -1,7 +1,7 @@
 import { adminCollectionFileContentUrl, adminCollectionFilesUrl, adminMutationRequest, adminUploadRequest, apiRequest, normalizeError } from "../api.js";
 import { canAdminAction } from "../auth.js";
 import { confirmDialog } from "../dialog.js";
-import { SLOW_SERVER_TEXT, appendChildren, appendText, clearNode, createBadge, createButton, createEl, formatBytes, formatCount, formatDateTime, showErrorToast, showToast, startSlowNotice } from "../dom.js";
+import { SLOW_SERVER_TEXT, appendChildren, appendText, clearNode, createBadge, createButton, createEl, createRelativeTime, formatBytes, formatCount, formatDateTime, setButtonLoading, showErrorToast, showToast, startSlowNotice } from "../dom.js";
 import { describeUploadLimits } from "../serverInfo.js";
 import { elements, state } from "../state.js";
 import { watchJob } from "../jobWatch.js";
@@ -20,6 +20,53 @@ import { settingValues } from "./settings.js";
  */
 function needsOcr(file) {
   return file.ocrNeed === "image_file" || file.ocrNeed === "scanned_pages";
+}
+
+/**
+ * The documents whose name carries the filter text, case-insensitive. The list is the API's own (a folder
+ * collection can hold hundreds), so filtering is a substring match on the name only — the one thing a user
+ * looking for a file knows of it.
+ */
+export function filterFilesByName(files, text) {
+    const needle = foldName((text || "").trim());
+    if (!needle) return files;
+    return files.filter((file) => foldName(file.name || "").includes(needle));
+}
+
+/**
+ * A name as the filter compares it: any case, and composed or decomposed letters alike (a name uploaded from
+ * a Mac arrives decomposed). The dotted and dotless Turkish i all count as "i": lower-casing by the browser's
+ * locale would make "inv" miss "INVOICE" on a Turkish screen, and the default one "izmir" miss "\u0130zmir".
+ */
+function foldName(value) {
+    return value.toLowerCase().normalize("NFD").replace(/i\u0307/g, "i").replace(/\u0131/g, "i").normalize("NFC");
+}
+
+/**
+ * The documents sorted by one column; key null keeps the API's order. A new array — the API's answer is
+ * rendered nowhere else but is also re-read after quiet refreshes, so it is never mutated in place. Names
+ * compare in the user's locale, sizes and modification times as what they are. A missing value sorts last in
+ * both directions, so a file without a date does not jump around when the direction flips.
+ */
+export function sortFiles(files, key, direction) {
+    if (!key) return [...files];
+    const dir = direction === -1 ? -1 : 1;
+    const value = (file) => {
+        if (key === "size") return file.sizeBytes;
+        // An unreadable date counts as missing: NaN compares with nothing and would scramble the order.
+        if (key === "modified") return file.modifiedAt ? (new Date(file.modifiedAt).getTime() || null) : null;
+        return file.name;
+    };
+    const compare = (a, b) => {
+        const va = value(a);
+        const vb = value(b);
+        const noA = va === null || va === undefined;
+        const noB = vb === null || vb === undefined;
+        if (noA || noB) return noA - noB;
+        if (key === "name") return String(va).localeCompare(String(vb), undefined, { numeric: true }) * dir;
+        return (va === vb ? 0 : va < vb ? -1 : 1) * dir;
+    };
+    return [...files].sort(compare);
 }
 
 // The uploads of the session, tracked here and not in state.files: resetFilesTab() replaces that object
@@ -53,7 +100,10 @@ export function resetFilesTab() {
     // An upload started in the collection that is closing is not stopped here: the user picked those files for
     // that collection, so its remaining batches still go there. It only stops drawing until that collection is
     // opened again, because the state.files it drew into is replaced below.
-    state.files = { collectionId: null, data: null, loading: false, uploading: false, error: null, rejected: [], upload: null };
+    state.files = { collectionId: null, data: null, loading: false, uploading: false, error: null, rejected: [], upload: null, filterText: "", sortKey: null, sortDirection: 1 };
+    // The input is the session's element, not redrawn with the list: what was typed for one collection
+    // must not filter the next one's documents.
+    if (elements.filesSearch) elements.filesSearch.value = "";
     showUploadOf(state.selectedCollection?.id);
     renderCollectionFiles();
 }
@@ -130,6 +180,8 @@ export async function loadCollectionFiles({ quiet = false } = {}) {
             state.files.slow = false;
             const changed = JSON.stringify([state.files.data, state.files.error ? normalizeError(state.files.error).message : null]) !== before;
             if (!quiet || changed) renderCollectionFiles();
+            // A load that went through takes the notice of an earlier failed one away.
+            if (!state.files.error && !state.files.uploading) setFilesUploadStatus("");
             // Kept on screen after a failed refresh: say so, and when the list was loaded.
             if (state.files.error && state.files.data) {
                 setFilesUploadStatus(`Could not refresh the documents (${normalizeError(state.files.error).message}). Showing the list loaded at ${formatDateTime(state.files.loadedAt)}.`);
@@ -225,6 +277,8 @@ export function renderCollectionFiles() {
     const files = state.files || {};
     const data = files.data;
     const canManage = canAdminAction("manageDocuments");
+    // The sort buttons are drawn again with the table: remember which one the keyboard is on.
+    const focusedSort = document.activeElement?.dataset?.sortKey;
     clearNode(elements.filesList);
     clearNode(elements.filesRejected);
     elements.filesRejected.classList.add("hidden");
@@ -235,6 +289,9 @@ export function renderCollectionFiles() {
             : files.error ? "The documents could not be loaded." : "";
         elements.filesDropZone.classList.add("hidden");
         elements.filesChangedBanner.classList.add("hidden");
+        // Nothing to filter or refresh until the list is there: the toolbar leaves with it, so a collection
+        // still loading never shows the one that was open before.
+        if (elements.filesToolbar) elements.filesToolbar.classList.add("hidden");
         return;
     }
 
@@ -281,6 +338,11 @@ export function renderCollectionFiles() {
     const pendingChanged = new Set(pendingOf("changed"));
     const pendingRemoved = pendingOf("removed");
 
+    // The filter and the refresh button are worth their place only when there is a list to read; an empty
+    // collection's message below says enough on its own. The toolbar stays while the list does, so a filter
+    // that matches nothing still shows what it filtered.
+    if (elements.filesToolbar) elements.filesToolbar.classList.toggle("hidden", fileCount === 0);
+
     if (fileCount === 0) {
         elements.filesList.appendChild(createEl(
             "p",
@@ -294,7 +356,12 @@ export function renderCollectionFiles() {
         return;
     }
 
-    elements.filesList.appendChild(createEl("p", "text-xs text-slate-500", `${formatCount(fileCount)} files · ${formatBytes(data.totalBytes)}`));
+    const visibleFiles = sortFiles(filterFilesByName(data.files, state.files.filterText), state.files.sortKey, state.files.sortDirection);
+    const summaryText = visibleFiles.length === fileCount
+        ? `${formatCount(fileCount)} files · ${formatBytes(data.totalBytes)}`
+        : `${formatCount(visibleFiles.length)} of ${formatCount(fileCount)} files`;
+    // A live region would have to outlive the redraw, so the count is not announced; it is read in place.
+    elements.filesList.appendChild(createEl("p", "text-xs text-slate-500", summaryText));
 
     // Files this collection cannot search because its OCR is off. What a file needs is the documents API's answer
     // (the job that read it, or its type); nothing here works it out, and an unknown answer stays unmarked.
@@ -309,11 +376,50 @@ export function renderCollectionFiles() {
     const table = createEl("table", "w-full text-sm");
     const head = createEl("thead", "bg-slate-50 text-xs uppercase text-slate-500");
     const headRow = createEl("tr");
-    ["Name", "Size", "Modified", ""].forEach((label) => headRow.appendChild(createEl("th", "px-3 py-2 text-left font-semibold", label)));
+    // The columns are the sort keys; a click sorts ascending, a second click flips the direction, a click on
+    // another column starts it ascending. The arrow marks the column the list is sorted by — without it one
+    // could not tell the API's own order from a sorted one that happens to look like it.
+    let sortButtonToFocus = null;
+    const columns = [
+        { label: "Name", key: "name" },
+        { label: "Size", key: "size" },
+        { label: "Modified", key: "modified" },
+        { label: "", key: null },
+    ];
+    columns.forEach((column) => {
+        const th = createEl("th", "px-3 py-2 text-left font-semibold");
+        if (!column.key) {
+            appendText(th, column.label);
+        } else {
+            const active = state.files.sortKey === column.key;
+            const button = createEl("button", `uppercase${active ? " text-indigo-600" : " hover:text-slate-700"}`, column.label);
+            button.type = "button";
+            button.dataset.sortKey = column.key;
+            if (active) {
+                // For the eye only: a screen reader has aria-sort on the column.
+                const arrow = createEl("span", "", state.files.sortDirection === 1 ? " ▲" : " ▼");
+                arrow.setAttribute("aria-hidden", "true");
+                button.appendChild(arrow);
+            }
+            if (focusedSort === column.key) sortButtonToFocus = button;
+            button.title = active && state.files.sortDirection === 1 ? "Sorted ascending: click to flip" : active ? "Sorted descending: click to flip" : `Sort by ${column.label.toLowerCase()}`;
+            button.addEventListener("click", () => {
+                if (state.files.sortKey === column.key) state.files.sortDirection = state.files.sortDirection === 1 ? -1 : 1;
+                else {
+                    state.files.sortKey = column.key;
+                    state.files.sortDirection = 1;
+                }
+                renderCollectionFiles();
+            });
+            th.appendChild(button);
+            th.setAttribute("aria-sort", active ? (state.files.sortDirection === 1 ? "ascending" : "descending") : "none");
+        }
+        headRow.appendChild(th);
+    });
     head.appendChild(headRow);
     table.appendChild(head);
     const body = createEl("tbody", "divide-y divide-slate-100");
-    data.files.forEach((file) => {
+    visibleFiles.forEach((file) => {
         const row = createEl("tr", "hover:bg-slate-50");
         // A document taken out of search keeps its place in the listing: the dimming sits on the
         // row's text cells and not on the row, because opacity on the row would dim the row's own
@@ -340,7 +446,7 @@ export function renderCollectionFiles() {
         }
         row.appendChild(nameCell);
         row.appendChild(createEl("td", `px-3 py-2 text-slate-500 whitespace-nowrap${dimmed}`, formatBytes(file.sizeBytes)));
-        row.appendChild(createEl("td", `px-3 py-2 text-slate-500 whitespace-nowrap${dimmed}`, formatDateTime(file.modifiedAt)));
+        row.appendChild(createRelativeTime("td", `px-3 py-2 text-slate-500 whitespace-nowrap${dimmed}`, file.modifiedAt));
         const actionCell = createEl("td", "px-3 py-2 text-right whitespace-nowrap");
         // Open: the document itself in a new browser tab (the route streams the file with its own security
         // headers — inline for PDF/PNG/JPEG/TXT/MD, a download for everything else). Every role that may
@@ -377,7 +483,13 @@ export function renderCollectionFiles() {
     });
     table.appendChild(body);
     wrapper.appendChild(table);
-    elements.filesList.appendChild(wrapper);
+    if (visibleFiles.length === 0) {
+        elements.filesList.appendChild(createEl("p", "text-sm text-slate-500 italic", `No document's name carries "${state.files.filterText.trim()}".`));
+    } else {
+        elements.filesList.appendChild(wrapper);
+        // A redraw must not pull a scrolled list back to its header.
+        sortButtonToFocus?.focus({ preventScroll: true });
+    }
     if (pendingRemoved.length > 0) {
         elements.filesList.appendChild(createEl("p", "mt-3 text-xs text-slate-600", `Removed from the folder, still in the index: ${pendingRemoved.join(", ")}`));
     }
@@ -694,4 +806,25 @@ export function bindDocumentsTabEvents() {
         });
     });
     elements.btnFilesReindex?.addEventListener("click", () => reindexCollection());
+    elements.filesSearch?.addEventListener("input", (event) => {
+        state.files.filterText = event.target.value;
+        renderCollectionFiles();
+    });
+    // Escape with a filter typed clears the filter; it must not also close the inspector around it.
+    elements.filesSearch?.addEventListener("keydown", (event) => {
+        if (event.key !== "Escape" || !event.target.value) return;
+        event.preventDefault();
+        event.stopPropagation();
+        event.target.value = "";
+        state.files.filterText = "";
+        renderCollectionFiles();
+    });
+    elements.filesRefresh?.addEventListener("click", async () => {
+        setButtonLoading(elements.filesRefresh, true, "Refreshing...");
+        try {
+            await loadCollectionFiles();
+        } finally {
+            setButtonLoading(elements.filesRefresh, false);
+        }
+    });
 }

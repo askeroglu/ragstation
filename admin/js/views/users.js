@@ -1,7 +1,7 @@
 import { adminMutationRequest, adminUsersUrl, adminUserUrl, apiRequest } from "../api.js";
 import { canAdminAction, loadAdminSession } from "../auth.js";
 import { confirmDialog, formDialog } from "../dialog.js";
-import { clearNode, createButton, createEl, formatDateTime, showErrorToast, showToast } from "../dom.js";
+import { clearNode, createButton, createEl, createRelativeTime, showErrorToast, showToast } from "../dom.js";
 import { elements, state } from "../state.js";
 import { registerForm } from "../unsavedUi.js";
 
@@ -79,7 +79,7 @@ export function renderUsers() {
         select.addEventListener("change", () => void changeRole(user, select));
         roleCell.appendChild(select);
         row.appendChild(roleCell);
-        row.appendChild(createEl("td", "px-3 py-2 text-xs text-slate-500", `${formatDateTime(user.createdAt)} by ${user.createdBy}`));
+        row.appendChild(createRelativeTime("td", "px-3 py-2 text-xs text-slate-500", user.createdAt, { suffix: ` by ${user.createdBy}` }));
         const actions = createEl("td", "px-3 py-2 text-right whitespace-nowrap space-x-3");
         actions.appendChild(createButton("New password", "text-xs font-medium text-indigo-600 hover:text-indigo-800", () => void setPassword(user)));
         actions.appendChild(createButton("Remove", "text-xs font-medium text-rose-600 hover:text-rose-800", () => void removeUser(user)));

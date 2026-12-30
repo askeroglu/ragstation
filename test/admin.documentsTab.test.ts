@@ -178,6 +178,9 @@ type Panel = {
       error: unknown;
       rejected: { name: string; reason: string }[];
       upload: { entries: UploadEntry[] } | null;
+      filterText: string;
+      sortKey: string | null;
+      sortDirection: number;
     };
     auth: { authenticated: boolean; capabilities: string[] };
     selectedCollection: { id: string; displayName: string; ocr?: boolean } | null;
@@ -191,6 +194,8 @@ type DocumentsTab = {
   loadCollectionFiles(options?: { quiet?: boolean }): Promise<void>;
   stopUploadsInFlight(): void;
   uploadCollectionDocuments(files: File[]): Promise<void>;
+  renderCollectionFiles(): void;
+  bindDocumentsTabEvents(): void;
 };
 
 let tab: DocumentsTab;
@@ -222,7 +227,7 @@ describe("the Documents tab", () => {
     filesResponse = null;
     tab = (await import(new URL("../admin/js/views/documents.js", import.meta.url).href)) as DocumentsTab;
     panel = (await import(new URL("../admin/js/state.js", import.meta.url).href)) as Panel;
-    panel.state.files = { collectionId: null, data: null, loading: false, uploading: false, error: null, rejected: [], upload: null };
+    panel.state.files = { collectionId: null, data: null, loading: false, uploading: false, error: null, rejected: [], upload: null, filterText: "", sortKey: null, sortDirection: 1 };
     panel.state.auth = { authenticated: false, capabilities: ["manageDocuments"] };
     panel.state.selectedCollection = null;
     panel.state.collections = [];
@@ -503,5 +508,149 @@ describe("the Documents tab", () => {
     const drawn = textOf(panel.elements.filesList);
     assert.doesNotMatch(drawn, /Needs OCR/, "a file RAGStation has not read is not marked");
     assert.doesNotMatch(drawn, /cannot be searched/);
+  });
+
+  /** A collection with documents whose names, sizes and ages differ, so the order they are drawn in says how they were sorted. */
+  async function openFilesForSorting(): Promise<void> {
+    panel.state.selectedCollection = COLLECTIONS.alpha;
+    filesResponse = {
+      collectionId: "alpha",
+      writable: true,
+      totalBytes: 60,
+      files: [
+        { name: "middle.txt", sizeBytes: 20, supported: true, modifiedAt: "2024-01-02T00:00:00Z", ocrNeed: null },
+        { name: "alpha-report.txt", sizeBytes: 30, supported: true, modifiedAt: "2024-01-03T00:00:00Z", ocrNeed: null },
+        { name: "zeta.txt", sizeBytes: 10, supported: true, modifiedAt: "2024-01-01T00:00:00Z", ocrNeed: null },
+      ],
+    };
+    tab.resetFilesTab();
+    await tab.loadCollectionFiles();
+  }
+
+  it("filters the documents by name as the filter text changes, and says how many of the list remain", async () => {
+    await openFilesForSorting();
+    assert.match(textOf(panel.elements.filesList), /3 files · /);
+
+    panel.state.files.filterText = "report";
+    tab.renderCollectionFiles();
+    const drawn = textOf(panel.elements.filesList);
+    assert.match(drawn, /1 of 3 files/, "the summary says what the filter left");
+    assert.ok(drawn.includes("alpha-report.txt"));
+    assert.ok(!drawn.includes("zeta.txt"), "the filtered-out files are not drawn");
+  });
+
+  it("says what the filter was when no document's name carries it, instead of showing an empty table", async () => {
+    await openFilesForSorting();
+    panel.state.files.filterText = "no such document";
+    tab.renderCollectionFiles();
+    const drawn = textOf(panel.elements.filesList);
+    assert.match(drawn, /No document's name carries "no such document"/);
+    assert.ok(!drawn.includes("zeta.txt"), "no rows behind the message");
+  });
+
+  it("draws the rows in the order the sort state names", async () => {
+    await openFilesForSorting();
+    const order = () => {
+      const drawn = textOf(panel.elements.filesList);
+      return ["alpha-report.txt", "middle.txt", "zeta.txt"].map((name) => drawn.indexOf(name));
+    };
+
+    panel.state.files.sortKey = "name";
+    panel.state.files.sortDirection = 1;
+    tab.renderCollectionFiles();
+    const byName = order();
+    assert.ok(byName[0] < byName[1] && byName[1] < byName[2], "name ascending: alpha-report, middle, zeta");
+
+    panel.state.files.sortKey = "size";
+    panel.state.files.sortDirection = -1;
+    tab.renderCollectionFiles();
+    const drawn = textOf(panel.elements.filesList);
+    const bySize = ["alpha-report.txt", "middle.txt", "zeta.txt"].map((name) => drawn.indexOf(name));
+    assert.ok(bySize[0] < bySize[1] && bySize[1] < bySize[2], "size descending: 30, 20, 10");
+  });
+
+  it("keeps the sort and the filter over a background refresh, and drops them for the next collection", async () => {
+    await openFilesForSorting();
+    panel.state.files.sortKey = "size";
+    panel.state.files.sortDirection = 1;
+    panel.state.files.filterText = "txt";
+    await tab.loadCollectionFiles({ quiet: true });
+    assert.equal(panel.state.files.sortKey, "size", "a refresh of the same collection keeps the view as it was");
+    assert.equal(panel.state.files.filterText, "txt");
+
+    await openFiles("beta");
+    assert.equal(panel.state.files.sortKey, null, "the next collection starts in the API's own order");
+    assert.equal(panel.state.files.filterText, "", "and unfiltered");
+  });
+
+  it("keeps the keyboard on the sort button it was on when the table is drawn again", async () => {
+    await openFilesForSorting();
+    const document = globals.document as { activeElement: unknown; createElement: () => StubNode };
+    const create = document.createElement;
+    const focused: string[] = [];
+    document.createElement = () => {
+      const node = create() as StubNode & { dataset: Record<string, string>; focus(): void };
+      node.focus = () => focused.push(node.dataset.sortKey ?? "");
+      return node;
+    };
+    try {
+      document.activeElement = { dataset: { sortKey: "size" } };
+      tab.renderCollectionFiles();
+    } finally {
+      document.createElement = create;
+      document.activeElement = null;
+    }
+    assert.deepEqual(focused, ["size"]);
+  });
+
+  it("still says what was removed from the folder when the filter matches nothing", async () => {
+    panel.state.selectedCollection = COLLECTIONS.alpha;
+    filesResponse = {
+      collectionId: "alpha",
+      writable: false,
+      sourceFolder: "handbook",
+      totalBytes: 10,
+      files: [{ name: "kept.txt", sizeBytes: 10, supported: true, modifiedAt: null, ocrNeed: null }],
+      folderIndex: { status: "changes_pending", pending: { added: [], changed: [], removed: ["gone.txt"] } },
+    };
+    tab.resetFilesTab();
+    await tab.loadCollectionFiles();
+    panel.state.files.filterText = "no such document";
+    tab.renderCollectionFiles();
+    assert.match(textOf(panel.elements.filesList), /Removed from the folder, still in the index: gone\.txt/);
+  });
+
+  it("takes the notice of a failed refresh away once a load goes through", async () => {
+    await openFilesForSorting();
+    const realFetch = globals.fetch;
+    globals.fetch = async () => Promise.reject(new Error("offline"));
+    try {
+      await tab.loadCollectionFiles({ quiet: true });
+    } finally {
+      globals.fetch = realFetch;
+    }
+    assert.match(panel.elements.filesUploadStatus.textContent, /Could not refresh the documents/);
+    await tab.loadCollectionFiles();
+    assert.equal(panel.elements.filesUploadStatus.textContent, "");
+  });
+
+  it("clears the filter on Escape and keeps that press from the inspector around it", async () => {
+    await openFilesForSorting();
+    const search = panel.elements.filesSearch as StubNode & Record<string, unknown>;
+    let keydown: ((event: unknown) => void) | undefined;
+    search.addEventListener = (type: string, listener: (event: unknown) => void) => {
+      if (type === "keydown") keydown = listener;
+    };
+    tab.bindDocumentsTabEvents();
+    search.value = "zeta";
+    panel.state.files.filterText = "zeta";
+    let stopped = 0;
+    const press = () => keydown?.({ key: "Escape", target: search, preventDefault: () => {}, stopPropagation: () => stopped++ });
+    press();
+    assert.equal(search.value, "");
+    assert.equal(panel.state.files.filterText, "");
+    assert.equal(stopped, 1);
+    press();
+    assert.equal(stopped, 1, "with nothing typed, Escape reaches the inspector");
   });
 });

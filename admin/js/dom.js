@@ -45,6 +45,48 @@ export async function copyToClipboard(text) {
     }
 }
 
+/**
+ * An element that says how long ago `value` was, with the exact time on its title. It remembers the value,
+ * so refreshRelativeTimes() can bring the words up to date: the lists redraw only when the server's answer
+ * changed, and "just now" would otherwise stand on an idle screen for hours.
+ */
+export function createRelativeTime(tag, className, value, { prefix = "", suffix = "", titlePrefix = "" } = {}) {
+    const node = createEl(tag, className, `${prefix}${formatRelativeTime(value)}${suffix}`);
+    if (value) {
+        node.title = `${titlePrefix}${formatDateTime(value)}`;
+        Object.assign(node.dataset, { relativeTime: value, prefix, suffix });
+    }
+    return node;
+}
+
+/** Rewrites the words of every createRelativeTime() element in place: nothing is redrawn, so focus stays. */
+export function refreshRelativeTimes(root = document) {
+    for (const node of root.querySelectorAll("[data-relative-time]")) {
+        const { relativeTime, prefix, suffix } = node.dataset;
+        node.textContent = `${prefix}${formatRelativeTime(relativeTime)}${suffix}`;
+    }
+}
+
+/**
+ * A small inline "Copy" button that copies the given text (the full id, not the shortened one on screen).
+ * The feedback is a toast, like the copy buttons of the code samples. A browser that refuses gets the full id
+ * in the toast: the screen shows only its start, so there is nothing else to select. Used wherever an id is
+ * shown shortened — hovering the id gives the title, but copying is what one actually does with an id.
+ */
+export function createCopyButton(text, what) {
+    return createButton(
+        "Copy",
+        "text-[11px] font-medium text-indigo-600 hover:text-indigo-800",
+        async () => {
+            const name = `${what.charAt(0).toUpperCase()}${what.slice(1)}`;
+            if (await copyToClipboard(text)) showToast(`${name} copied.`, "success");
+            else showToast(`Could not copy. ${name}: ${text}`, "error", { durationMs: 20000 });
+        },
+        // Every button reads "Copy": the accessible name says which id each one copies.
+        { title: `Copy the ${what}`, ariaLabel: `Copy the ${what} ${text}` },
+    );
+}
+
 export function isRecord(value) {
     return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
@@ -54,6 +96,29 @@ export function formatDateTime(value) {
     const date = new Date(value);
     if (Number.isNaN(date.getTime())) return String(value);
     return date.toLocaleString();
+}
+
+/**
+ * How long ago an ISO timestamp is, in words, for the places that read it at a glance: "just now", "5 min ago",
+ * "3 hr ago", "4 days ago". A timestamp in the future reads "just now" (clock skew of a second server is not
+ * the reader's problem); anything older than 30 days is the date itself, because at that distance the day is
+ * what one wants to know. The full timestamp belongs on the element's title — formatDateTime — so the absolute
+ * answer stays a hover away.
+ */
+export function formatRelativeTime(value) {
+    if (!value) return "-";
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return String(value);
+    const diffMs = Date.now() - date.getTime();
+    if (diffMs < 45 * 1000) return "just now";
+    const minutes = Math.floor(diffMs / 60000);
+    if (minutes < 1) return "1 min ago";
+    if (minutes < 60) return `${minutes} min ago`;
+    const hours = Math.floor(minutes / 60);
+    if (hours < 24) return `${hours} hr ago`;
+    const days = Math.floor(hours / 24);
+    if (days < 30) return `${days} ${days === 1 ? "day" : "days"} ago`;
+    return date.toLocaleDateString();
 }
 
 /** The time of day (HH:MM:SS, local) of an ISO timestamp; "-" when there is none. */

@@ -1,6 +1,6 @@
 import { adminCollectionUrl, apiRequest, normalizeError } from "../api.js";
 import { canAdminAction } from "../auth.js";
-import { appendChildren, clearNode, createEl, formatCount, formatDateTime, getCollectionCardStatusBadge, getCollectionCardStatusNote, renderApiErrorContent, showErrorToast } from "../dom.js";
+import { appendChildren, clearNode, createEl, createRelativeTime, formatCount, formatDateTime, getCollectionCardStatusBadge, getCollectionCardStatusNote, renderApiErrorContent, showErrorToast } from "../dom.js";
 import { API, elements, state } from "../state.js";
 import { guardNavigation } from "../unsavedUi.js";
 import { normalizeAuditCollectionValues, renderAuditFilterControls } from "./audit.js";
@@ -142,7 +142,7 @@ export function renderCollections() {
         const version = createEl("span", "truncate", `Version: ${collection.activeVersion || "-"}`);
         version.title = collection.activeVersion || "";
         footer.appendChild(version);
-        footer.appendChild(createEl("span", "", formatDateTime(collection.updatedAt)));
+        footer.appendChild(createRelativeTime("span", "", collection.updatedAt, { titlePrefix: "Updated " }));
 
         appendChildren(card, [icon, statusBadge, statusNote, title, desc, source, footer]);
         grid.appendChild(card);

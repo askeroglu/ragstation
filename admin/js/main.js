@@ -386,6 +386,13 @@ export function bindEvents() {
             void requestCloseInspector();
             return;
         }
+        // The job detail is the other panel on screen: Escape closes it before it reaches the pickers,
+        // exactly like the Close button in its corner.
+        // Only on the Jobs view: elsewhere the detail is not on screen (it keeps its job for the way back).
+        if (state.currentView === "jobs" && state.jobDetailId) {
+            closeJobDetail();
+            return;
+        }
         closeAuditPickers();
     });
     document.addEventListener("click", (event) => {
