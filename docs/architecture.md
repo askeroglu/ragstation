@@ -138,6 +138,7 @@ The HTTP surface of the repo consists of these main endpoints:
 - `GET /`
 - `GET /health`
 - `GET /ready`
+- `GET /openapi.yaml` (this API's own description, read from `docs/openapi.yaml` next to the code)
 - `POST /v1/admin/collections`
 - `PATCH /v1/admin/collections/:collectionId`
 - `POST /v1/admin/collections/:collectionId/reindex`
@@ -843,7 +844,7 @@ What this flow means in the backend architecture:
 Role:
 
 - Express middleware and router composition
-- the `/health` and registry-aware `/ready` endpoints
+- the `/health` and registry-aware `/ready` endpoints, and the `/openapi.yaml` route that answers this API's own description
 - wiring the admin and rag routers
 
 Architectural reading:
