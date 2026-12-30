@@ -64,7 +64,7 @@ describe("makeExternalRerankRunner", () => {
       documents: ["a", "abcd", "ab"],
       top_n: 3,
     });
-    assert.equal(captured.headers?.Authorization, "secret-key-123" && `Bearer secret-key-123`);
+    assert.equal(captured.headers?.Authorization, `Bearer secret-key-123`);
     assert.deepEqual(outcome, { applied: true, scores: [0.1, 0.9, 0.5] });
   });
 
