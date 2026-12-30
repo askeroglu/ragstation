@@ -64,6 +64,7 @@ These are decisions the project has made. They decide what fits RAGStation. A pu
 
 ### What RAGStation is
 
+- **A backend first of all.** Our main work is the backend and its `/v1` API, which people use in their own projects. The admin panel, the MCP server, the chat widget and the code samples are there to help them, and are built on that same API: anyone should be able to write a better panel or MCP server than ours with the API alone. What is not in the API exists nowhere else either (see [API first](#how-it-is-built)).
 - **Retrieval first.** RAGStation finds the evidence in your documents (`/retrieve`). Answering with a chat model (`/query`) is optional. The chat model runs outside RAGStation — it is never bundled with, or run inside, the server — so its limits are stated honestly, never promised away. Why, and what does run inside: [roadmap, Not planned](docs/roadmap.md#not-planned).
 - **One server, one organisation.** The admin is the server's owner. Several organisations run several servers.
 - **No conversation history.** Each `/query` question is answered on its own and RAGStation stores no conversations. An app that needs follow-up questions keeps the conversation itself.
@@ -71,7 +72,11 @@ These are decisions the project has made. They decide what fits RAGStation. A pu
 
 ### How it is built
 
-- **API first.** Every feature is in the API (`/v1`) first, documented in `docs/openapi.yaml`. The admin panel is only a client of that API: it reads capabilities, settings, limits and allowed values from it and keeps no copies of its own.
+- **API first.** Every feature is built in the backend and offered by the API (`/v1`) first, documented in `docs/openapi.yaml`. Everything else rests on that API: the admin panel, the MCP server, the chat widget and code samples, and any add-on that comes later.
+  - An add-on offers only what the API already offers, through the same backend operation. It has no feature and no logic of its own; otherwise the same work gets written several times and the copies drift apart.
+  - When the API lacks something an add-on needs, add it to the backend and the API first. There are no interim solutions inside the add-on, and a pull request that brings one is not merged.
+  - An MCP tool needs an endpoint under `/v1/rag` that does the same work. Describing the tool under `/v1/rag/mcp` is not enough.
+  - The admin panel reads capabilities, settings, limits and allowed values from the API and keeps no copies of its own.
 - **LangChain first.** RAGStation reaches external systems through LangChain's standard classes: vector store (`VectorStore`), embeddings (`Embeddings`), chat model, rerankers (`BaseDocumentCompressor`), retrievers (`BaseRetriever`) and document readers (`BaseDocumentLoader`). This is what lets one component be swapped for another later.
   - Use a package LangChain maintains. `@langchain/community` is sunset and is not installed: do not add it back.
   - When LangChain's ready-made class does not fit, write your own class on the same LangChain base class, and write the reason in `docs/architecture.md`.

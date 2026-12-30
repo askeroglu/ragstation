@@ -1,3 +1,7 @@
+## We build a backend
+
+Our main work is the backend and its `/v1` API, which people use in their own projects. The admin panel, the MCP server and the code samples are there to help them and are built on that same API, so anyone could write a better one with the API alone. What is not in the API may not exist in any of them: build it in the backend and the API first, with no interim solution in the add-on. Details: [CLAUDE.md](CLAUDE.md#the-first-rule-we-build-a-backend).
+
 ## Contributing
 
 Read [CLAUDE.md](CLAUDE.md) (project rules and conventions) and [CONTRIBUTING.md](CONTRIBUTING.md) (pull request process) before changing anything. Work on a branch and open a pull request; never push to `main`.
