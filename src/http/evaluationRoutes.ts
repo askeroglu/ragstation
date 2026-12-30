@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
+import path from "node:path";
 import type { NextFunction, Request, RequestHandler, Response, Router } from "express";
 import { z } from "zod";
 import type { CollectionRegistry, RagCollection } from "../collections/types.js";
 import type { ResolvedConfig } from "../config.js";
 import { matchesExpectedFile } from "../evaluation/measure.js";
+import { publicSourcePath } from "../paths.js";
 import { validateEvalOverrides } from "../evaluation/overrides.js";
 import { EvalRunRefusedError, startEvalRun, type EvalRunnerDeps } from "../evaluation/runner.js";
 import type { EvalQuestion, EvalRun } from "../evaluation/types.js";
@@ -114,7 +116,9 @@ async function expectFileWarnings(
     const warnings: EvalQuestionWarning[] = [];
     for (const [index, question] of questions.entries()) {
       if (question.expectFile === null) continue;
-      const matches = files.filter((file) => matchesExpectedFile(file.name, question.expectFile!));
+      // As a run matches: also the whole path a source of /retrieve shows.
+      const matches = files.filter((file) => matchesExpectedFile(file.name, question.expectFile!)
+        || matchesExpectedFile(publicSourcePath(path.join(source.folder, file.name), deps.runtimeConfig), question.expectFile!));
       // Only a document that search can return makes a name ambiguous.
       const searchable = matches.filter((file) => file.supported && !hidden.has(file.name));
       const reason = matches.length === 0 ? "no_matching_document"
@@ -125,7 +129,8 @@ async function expectFileWarnings(
       if (reason) warnings.push({ questionIndex: index, expectFile: question.expectFile, reason });
     }
     return warnings;
-  } catch {
+  } catch (error) {
+    console.warn(`[evaluation] no expectFile warnings for collection ${collection.id}:`, error);
     return [];
   }
 }

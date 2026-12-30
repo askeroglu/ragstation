@@ -1622,11 +1622,11 @@ paths:
         A collection has at most one unfinished run, and at most 50 runs are kept (starting one more drops the
         oldest finished one). A run fails when the collection is re-indexed while it goes, when the reranker,
         keyword search or MMR it asks for could not run, and when three questions in a row (or all of them)
-        cannot be searched.
+        cannot be searched. A reranker that is busy or times out on a question only errors that question.
         409 EVALUATION_RUN_REFUSED when the collection has no questions (details.reason no_questions), was never
         indexed (never_indexed) or has an unfinished run (run_active).
-        How a run measures: each question is searched twice. The measured search has no distance threshold and
-        goes at least 10 deep (with a reranker, as deep as its candidate pool): hit@1/hit@5/MRR and
+        How a run measures: each question is searched twice. The measured search has no distance threshold (the
+        run's rerankMinScore still applies) and goes at least 10 deep (with a reranker, as deep as its candidate pool): hit@1/hit@5/MRR and
         hitWithinThreshold come from it. The live search is the one /retrieve makes with the run's settings:
         hitVisible and correctlyRejected come from it. A question whose search fails is recorded with its error
         and excluded from the shares (an error is not a miss). A running run can be cancelled
@@ -3572,6 +3572,7 @@ components:
             - EVALUATION_RUN_REFUSED
             - EVALUATION_RUN_NOT_FOUND
             - EVALUATION_RUN_ACTIVE
+            - EVALUATION_RUN_NOT_ACTIVE
             - INTERNAL_ERROR
         message:
           type: string
@@ -6909,6 +6910,7 @@ components:
     EvaluationSettings:
       type: object
       description: The effective search settings of a run — every key set, nulls meaning the default or the feature off.
+      required: [hybridSearch, keywordWeight, rerankModel, rerankCandidates, rerankMinScore, mmr, mmrLambda, retrievalK, retrievalDistanceThreshold]
       properties:
         hybridSearch:
           type: boolean
@@ -7013,7 +7015,7 @@ components:
           description: Why this question could not be searched; null when it was measured. Errored questions are excluded from the summary's shares and counted in errorCount.
     EvaluationRun:
       type: object
-      required: [id, collectionId, status, overrides, progress, summary, error, startedAt, finishedAt]
+      required: [id, collectionId, status, overrides, settings, progress, summary, error, startedAt, finishedAt]
       properties:
         id:
           type: string

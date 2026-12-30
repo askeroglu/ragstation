@@ -82,7 +82,7 @@ Retrieval is RAGStation's own work and everything above applies to it. Answers (
 
 ## Evaluation runs
 
-An [evaluation run](./admin_api_endpoints.md#evaluation) searches its questions one after another, and one run at a time on the whole server. Its searches go through the same queues as live ones, with the same priority: each question is searched twice (the measured search and the live one, so a reranker scores twice), at most one search is in flight, and the queue wait (`queueTimeoutMs`) applies to it too. A search that runs out of it makes its question an errored one; three in a row fail the run.
+An [evaluation run](./admin_api_endpoints.md#evaluation) searches its questions one after another, and one run at a time on the whole server. Its searches go through the same queues as live ones, with the same priority: each question is searched twice (the measured search and the live one, so a reranker scores twice), at most one search is in flight, and the queue wait (`queueTimeoutMs`) applies to it too. A search that runs out of it, in the embedding queue or the reranker's, makes its question an errored one (so does a reranker timeout); three in a row, or every question, fail the run.
 
 ## Who sets what
 

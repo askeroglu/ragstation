@@ -105,7 +105,7 @@ export type EvalQuestionResult = {
   /** Milliseconds the search took (timings.totalMs of the retrieval); 0 for a question whose search failed. */
   searchMs: number;
   /**
-   * Why this question could not be searched (embedding service down, store timeout);
+   * Why this question could not be searched (embedding service down, store timeout, reranker busy);
    * null when it was measured. An errored question is not a miss — it is excluded from the hit-rate shares and
    * counted in the summary's errorCount instead.
    */

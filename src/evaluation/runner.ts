@@ -107,12 +107,19 @@ export async function startEvalRun(
 /** A reason a run stopped that may be shown to the client (other errors can carry paths or SQL). */
 class EvalRunFailure extends Error {}
 
+/** A reason one question could not be searched that may be shown to the client. */
+class EvalQuestionFailure extends Error {}
+
 /**
  * A live search whose reranker, keyword search or MMR could not run answers in plain vector order. A run must not:
  * its numbers would stand for settings that were never measured.
  */
 function assertRequestedStepsRan(search: RetrievalResult): void {
   if (search.rerank && !search.rerank.applied) {
+    // A full queue or a slow answer passes: the question errored, not the settings.
+    if (search.rerank.reason === "busy" || search.rerank.reason === "timeout") {
+      throw new EvalQuestionFailure(`The reranker did not answer this question in time (${search.rerank.reason}).`);
+    }
     throw new EvalRunFailure(`The reranker did not run (${search.rerank.reason}). Start the run again once it is ready, or set the override rerankModel to null.`);
   }
   // no_terms: the question has no word to search for, which a live search of it has not either.
@@ -254,7 +261,7 @@ async function executeEvalRun(
 function presentableError(caught: unknown, physicalCollection: string): string {
   // As a request answers them: a store that cannot be reached or lost the index has its own words.
   const error = vectorStoreErrorToRagQueryError(caught, { stage: "during-request", collectionName: physicalCollection }) ?? caught;
-  return error instanceof EvalRunFailure || error instanceof RagQueryError || error instanceof HttpError
+  return error instanceof EvalRunFailure || error instanceof EvalQuestionFailure || error instanceof RagQueryError || error instanceof HttpError
     ? error.message
     : "An internal error; the server log has the details.";
 }

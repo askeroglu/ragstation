@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import Database from "better-sqlite3";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, it } from "node:test";
@@ -166,7 +167,7 @@ describe("the evaluation API", () => {
 
   let cleanups: Array<() => Promise<void>> = [];
 
-  async function start(options: { adminAuth?: boolean; runtimeConfig?: ResolvedConfig } = {}) {
+  async function start(options: { adminAuth?: boolean; runtimeConfig?: ResolvedConfig; held?: Array<() => Promise<void>> } = {}) {
     runsEnded = [];
     registry = createSqliteCollectionRegistry({ dbPath: ":memory:" });
     if (options.adminAuth) await seedAdminUsers(registry, USERS);
@@ -174,7 +175,8 @@ describe("the evaluation API", () => {
     const adminAuth = options.adminAuth ? createAdminAuthService({ users: registry }) : openTestAdminAuth();
     // Runs execute in line: the test awaits them by polling the run row.
     const enqueue = (work: () => Promise<void>) => {
-      runsEnded.push(work().catch(() => {}));
+      if (options.held) options.held.push(work);
+      else runsEnded.push(work().catch(() => {}));
     };
     const app = createApp({
       runtimeConfig,
@@ -766,7 +768,7 @@ describe("the evaluation API", () => {
     const collection = await seedReadyCollection(reg);
     await call("PUT", `/v1/admin/collections/${collection.id}/evaluation/questions`, { body: { questions: QUESTIONS }, headers: tenantHeaders });
     retrieveAnswer = () => (retrieveCalls.length === 1
-      ? { sources: [], rerank: { model: "m", applied: false, reason: "timeout", candidates: 1 } }
+      ? { sources: [], rerank: { model: "m", applied: false, reason: "failed", candidates: 1 } }
       : { sources: [] }) as never;
     const started = await call("POST", `/v1/admin/collections/${collection.id}/evaluation/runs`, { headers: tenantHeaders });
     await Promise.all(runsEnded);
@@ -848,6 +850,111 @@ describe("the evaluation API", () => {
     assert.equal(run.summary.errorCount, 0);
     assert.equal(run.results[0].hitVisible, true);
     assert.equal(run.results[0].error, null);
+  });
+
+  /** A collection with these questions, each expecting a.md; `searched` sees every search of a started run. */
+  async function seedQuestions(reg: SqliteRegistry, names: string[]) {
+    const collection = await seedReadyCollection(reg);
+    await call("PUT", `/v1/admin/collections/${collection.id}/evaluation/questions`, {
+      body: { questions: names.map((question) => ({ question, expectFile: "a.md", expectContains: null })) },
+      headers: tenantHeaders,
+    });
+    return { collection, url: `/v1/admin/collections/${collection.id}/evaluation/runs` };
+  }
+
+  for (const reason of ["busy", "timeout"]) {
+    it(`a reranker that is ${reason} on one question errors that question, not the run`, async () => {
+      const { registry: reg } = await start();
+      const { collection, url } = await seedQuestions(reg, ["slow?", "fine?"]);
+      retrieveAnswer = (question) => (question === "slow?"
+        ? { sources: [], rerank: { model: "m", applied: false, reason, candidates: 1 } }
+        : { sources: [] }) as never;
+      const started = await call("POST", url, { headers: tenantHeaders });
+      await Promise.all(runsEnded);
+      const run = await reg.getEvalRun(tenantA, collection.id, started.body.run.id);
+      assert.equal(run?.status, "done");
+      assert.equal(run?.summary?.errorCount, 1);
+      assert.match(run?.results?.[0]?.error ?? "", new RegExp(reason));
+    });
+  }
+
+  it("a success resets the count of failures in a row", async () => {
+    const { registry: reg } = await start();
+    const { collection, url } = await seedQuestions(reg, ["bad1", "bad2", "good1", "bad3", "bad4", "good2"]);
+    retrieveAnswer = (question) => {
+      if (question.startsWith("bad")) throw new VectorStoreUnreachableError("down");
+      return { sources: [] };
+    };
+    const started = await call("POST", url, { headers: tenantHeaders });
+    await Promise.all(runsEnded);
+    const run = await reg.getEvalRun(tenantA, collection.id, started.body.run.id);
+    assert.equal(run?.status, "done");
+    assert.equal(run?.summary?.errorCount, 4);
+  });
+
+  it("a run cancelled while it waits its turn searches nothing, and the cancel is audited", async () => {
+    const held: Array<() => Promise<void>> = [];
+    const { registry: reg } = await start({ held });
+    const { collection, url } = await seedQuestions(reg, ["q?"]);
+    const started = await call("POST", url, { headers: tenantHeaders });
+    const runId = started.body.run.id;
+    assert.equal((await call("POST", `${url}/${runId}/cancel`, { headers: tenantHeaders })).status, 200);
+    for (const work of held) await work();
+    assert.equal(retrieveCalls.length, 0);
+    assert.equal((await reg.getEvalRun(tenantA, collection.id, runId))?.status, "cancelled");
+    await waitFor(async () => (await reg.listAuditLog!(tenantA, {})).auditLog.some((entry) => entry.operation === "evaluation_run_cancel"
+      && entry.collectionId === collection.id && entry.status === "succeeded"), "the cancel's audit row", 5_000, 20);
+  });
+
+  it("warnings read a folder collection, take a source's whole path, and give none for a folder that is gone", async (t) => {
+    const made = await makeTestRuntimeConfig();
+    const fs = await import("node:fs/promises");
+    const pathMod = await import("node:path");
+    const root = pathMod.join(made.runtimeConfig.projectRoot, "shared");
+    await fs.mkdir(pathMod.join(root, "hr"), { recursive: true });
+    await fs.writeFile(pathMod.join(root, "hr", "leave.md"), "x");
+    const runtimeConfig = { ...made.runtimeConfig, sourceFoldersDir: root };
+    const { registry: reg, onCleanup } = await start({ runtimeConfig });
+    onCleanup(made.cleanup);
+    const logged = t.mock.method(console, "warn", () => {});
+    const put = async (sourceFolder: string | null, names: string[]) => {
+      const collection = await reg.createCollection(tenantA, { ...builtinCollection(sourceFolder ?? "uploads"), sourceFolder });
+      if (!sourceFolder) await writeCollectionFiles(runtimeConfig, collection.id, { "a.md": "x" });
+      const answer = await call("PUT", `/v1/admin/collections/${collection.id}/evaluation/questions`, {
+        body: { questions: names.map((expectFile) => ({ question: "q?", expectFile: expectFile.replace("ID", collection.id), expectContains: null })) },
+        headers: tenantHeaders,
+      });
+      assert.equal(answer.status, 200);
+      return (answer.body.warnings as Array<{ questionIndex: number }>).map((warning) => warning.questionIndex);
+    };
+    assert.deepEqual(await put("hr", ["leave.md", "hr/leave.md", "none.md"]), [2]);
+    const uploads = pathMod.relative(runtimeConfig.projectRoot, runtimeConfig.uploadsDir).split(pathMod.sep).join("/");
+    assert.deepEqual(await put(null, [`${uploads}/ID/a.md`]), [], "the path /retrieve shows");
+    assert.equal(logged.mock.callCount(), 0);
+    assert.deepEqual(await put("gone", ["none.md"]), []);
+    assert.equal(logged.mock.callCount(), 1);
+  });
+
+  it("a registry from before runs recorded their settings opens and records them", async () => {
+    const made = await makeTestRuntimeConfig();
+    const dbPath = made.runtimeConfig.registryPath;
+    try {
+      createSqliteCollectionRegistry({ dbPath }).close?.();
+      const old = new Database(dbPath);
+      old.exec("ALTER TABLE collection_eval_runs DROP COLUMN settings_json");
+      old.close();
+      const reopened = createSqliteCollectionRegistry({ dbPath });
+      const collection = await reopened.createCollection(tenantA, builtinCollection("Docs"));
+      await reopened.createEvalRun({
+        id: "r", collectionId: collection.id, tenantId: tenantA.tenantId, status: "done", overrides: null, settings: { retrievalK: 3 } as never,
+        questions: [], progressDone: 0, progressTotal: 0, summary: null, results: null, error: null,
+        startedAt: new Date().toISOString(), finishedAt: null,
+      });
+      assert.equal((await reopened.listEvalRuns(tenantA, collection.id))[0]?.settings?.retrievalK, 3);
+      reopened.close?.();
+    } finally {
+      await made.cleanup();
+    }
   });
 
   it("roles and action tokens: a viewer reads but never writes; an operator writes with a token", async () => {
