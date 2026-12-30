@@ -63,7 +63,7 @@ export function sortFiles(files, key, direction) {
         const noA = va === null || va === undefined;
         const noB = vb === null || vb === undefined;
         if (noA || noB) return noA - noB;
-        if (key === "name") return String(va).localeCompare(String(vb)) * dir;
+        if (key === "name") return String(va).localeCompare(String(vb), undefined, { numeric: true }) * dir;
         return (va === vb ? 0 : va < vb ? -1 : 1) * dir;
     };
     return [...files].sort(compare);
@@ -487,7 +487,8 @@ export function renderCollectionFiles() {
         elements.filesList.appendChild(createEl("p", "text-sm text-slate-500 italic", `No document's name carries "${state.files.filterText.trim()}".`));
     } else {
         elements.filesList.appendChild(wrapper);
-        sortButtonToFocus?.focus();
+        // A redraw must not pull a scrolled list back to its header.
+        sortButtonToFocus?.focus({ preventScroll: true });
     }
     if (pendingRemoved.length > 0) {
         elements.filesList.appendChild(createEl("p", "mt-3 text-xs text-slate-600", `Removed from the folder, still in the index: ${pendingRemoved.join(", ")}`));

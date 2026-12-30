@@ -124,6 +124,11 @@ describe("formatRelativeTime", () => {
 });
 
 describe("sortFiles", () => {
+  it("counts numbers in names: file2 before file10", () => {
+    const numbered = [{ name: "file10.pdf" }, { name: "file2.pdf" }];
+    assert.deepEqual(documents.sortFiles(numbered, "name", 1).map((f) => f.name), ["file2.pdf", "file10.pdf"]);
+  });
+
   const files = [
     { name: "beta.pdf", sizeBytes: 300, modifiedAt: "2024-01-03T00:00:00Z" },
     { name: "Alpha.pdf", sizeBytes: 100, modifiedAt: "2024-01-01T00:00:00Z" },
@@ -178,6 +183,18 @@ describe("filterFilesByName", () => {
   });
 });
 
+describe("jobDurationText", () => {
+  it("says how long a finished job ran, and nothing when the timestamps cannot say", async () => {
+    const { jobDurationText } = (await import(new URL("../admin/js/views/jobs.js", import.meta.url).href)) as {
+      jobDurationText(job: unknown): string | null;
+    };
+    assert.equal(jobDurationText({ startedAt: "2026-12-30T10:00:00Z", finishedAt: "2026-12-30T10:01:10Z" }), "1 min 10 sec");
+    assert.equal(jobDurationText({ startedAt: "2026-12-30T10:00:00Z" }), null);
+    assert.equal(jobDurationText({ startedAt: "2026-12-30T10:00:00Z", finishedAt: "2026-12-30T09:59:00Z" }), null);
+    assert.equal(jobDurationText({ startedAt: "unreadable", finishedAt: "2026-12-30T10:00:00Z" }), null);
+  });
+});
+
 describe("the audit log's correlation cell", () => {
   const row = audit.createAuditLogRow({
     timestamp: new Date().toISOString(),
@@ -201,12 +218,18 @@ describe("the audit log's correlation cell", () => {
   it("offers a copy button for every id, which copies the full one", () => {
     const nodes = flatten(row);
     const copies = nodes.filter((node) => node.type === "button" && textOf(node) === "Copy");
-    assert.equal(copies.length, 3, "request, job and index ids each carry one");
+    assert.deepEqual(copies.map((node) => (node as unknown as { ariaLabel: string }).ariaLabel).sort(), [
+      "Copy the index id phys-9999888877776666",
+      "Copy the job id job-1234567890abcdef",
+      "Copy the request id req-abcdef1234567890",
+    ]);
   });
 
   it("reads '-'" + " when the row carries no correlation at all", () => {
     const bare = audit.createAuditLogRow({ timestamp: new Date().toISOString(), operation: "admin_sign_in", status: "succeeded" });
     assert.ok(!flatten(bare).some((node) => node.href.includes("#/jobs/")));
+    const cell = row.children.findIndex((node) => flatten(node).some((child) => child.href.includes("#/jobs/")));
+    assert.equal(textOf(bare.children[cell]!), "-");
   });
 });
 
