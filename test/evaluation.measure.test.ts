@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { isHit, matchesExpectedFile, measureQuestion, summarizeResults, textContains } from "../src/evaluation/measure.js";
+import { erroredQuestionResult, isHit, matchesExpectedFile, measureQuestion, summarizeResults, textContains } from "../src/evaluation/measure.js";
 import { effectiveSearchSettings, validateEvalOverrides } from "../src/evaluation/overrides.js";
 import type { EvalQuestion } from "../src/evaluation/types.js";
 import type { RagCollection } from "../src/collections/types.js";
@@ -50,66 +50,90 @@ describe("isHit", () => {
 });
 
 describe("measureQuestion", () => {
+  const found = (sourcePath: string, distance: number, content = "It ends on 31 December 2026.") => ({ sourcePath, content, distance });
+
   it("ranks the first hit, keeps the best distance, and checks the threshold", () => {
-    const passages = [
-      { sourcePath: "other.md", content: "noise", distance: 0.3 },
-      { sourcePath: "agreement.md", content: "It ends on 31 December 2026.", distance: 0.5 },
-    ];
-    const result = measureQuestion(question(), passages, 0.7, 42);
+    const passages = [found("other.md", 0.3, "noise"), found("agreement.md", 0.5)];
+    const result = measureQuestion(question(), passages, passages, 0.7, 42);
     assert.equal(result.firstHitRank, 2);
     assert.equal(result.bestDistance, 0.3, "best distance is over all passages, hit or not");
     assert.equal(result.hitWithinThreshold, true);
+    assert.equal(result.hitVisible, true);
     assert.equal(result.correctlyRejected, null, "answerable questions have no rejection flag");
     assert.equal(result.searchMs, 42);
-    assert.equal(result.passages.length, 2);
+    assert.equal(result.error, null);
     assert.deepEqual(result.passages.map((p) => p.hit), [false, true]);
   });
 
   it("hit outside the threshold does not count as within", () => {
-    const passages = [{ sourcePath: "agreement.md", content: "It ends on 31 December 2026.", distance: 0.9 }];
-    const result = measureQuestion(question(), passages, 0.7, 10);
+    const result = measureQuestion(question(), [found("agreement.md", 0.9)], [], 0.7, 10);
     assert.equal(result.firstHitRank, 1, "the hit is still the hit");
     assert.equal(result.hitWithinThreshold, false, "but a real query would drop it");
+    assert.equal(result.hitVisible, false);
   });
 
-  it("no-answer questions: correctly rejected when everything is beyond the threshold (or nothing found)", () => {
+  it("hitVisible is what the live search answered, not arithmetic on the measured ordering", () => {
+    const measured = [found("agreement.md", 0.2)];
+    assert.equal(measureQuestion(question(), measured, [found("other.md", 0.3, "noise")], 0.7, 10).hitVisible, false);
+    assert.equal(measureQuestion(question(), [], measured, 0.7, 10).hitVisible, true);
+  });
+
+  it("no-answer questions: correctly rejected when the live search returns nothing", () => {
     const q = question({ expectFile: null, expectContains: null });
-    const beyond = measureQuestion(q, [{ sourcePath: "x.md", content: "t", distance: 0.9 }], 0.7, 10);
-    assert.equal(beyond.correctlyRejected, true);
-    const within = measureQuestion(q, [{ sourcePath: "x.md", content: "t", distance: 0.4 }], 0.7, 10);
-    assert.equal(within.correctlyRejected, false);
-    const empty = measureQuestion(q, [], 0.7, 10);
-    assert.equal(empty.correctlyRejected, true, "no passages at all is a correct rejection");
+    assert.equal(measureQuestion(q, [found("x.md", 0.9)], [], 0.7, 10).correctlyRejected, true);
+    assert.equal(measureQuestion(q, [found("x.md", 0.4)], [found("x.md", 0.4)], 0.7, 10).correctlyRejected, false);
+    const empty = measureQuestion(q, [], [], 0.7, 10);
     assert.equal(empty.firstHitRank, null);
     assert.equal(empty.bestDistance, null);
+  });
+
+  it("an errored question carries the error and nothing measured", () => {
+    const result = erroredQuestionResult(question(), "the embedding service is not reachable");
+    assert.equal(result.error, "the embedding service is not reachable");
+    assert.equal(result.firstHitRank, null);
+    assert.equal(result.hitVisible, false);
+    assert.equal(result.correctlyRejected, null);
+    assert.deepEqual(result.passages, []);
   });
 });
 
 describe("summarizeResults", () => {
   it("computes hit@1/hit@5/MRR over the answerable questions only", () => {
     const hitPassage = { sourcePath: "agreement.md", content: "It ends on 31 December 2026.", distance: 0.2 };
-    const mk = (rank: number | null) =>
-      measureQuestion(
-        question(),
-        rank === null
-          ? [{ sourcePath: "x.md", content: "t", distance: 0.1 }]
-          : [
-              ...Array.from({ length: rank - 1 }, (_, i) => ({ sourcePath: `n${i}.md`, content: "t", distance: 0.1 })),
-              hitPassage,
-            ],
-        0.7,
-        100,
-      );
-    const noAnswer = measureQuestion(question({ id: "na", expectFile: null, expectContains: null }), [], 0.7, 100);
+    const mk = (rank: number | null) => {
+      const passages = rank === null
+        ? [{ sourcePath: "x.md", content: "t", distance: 0.1 }]
+        : [...Array.from({ length: rank - 1 }, (_, i) => ({ sourcePath: `n${i}.md`, content: "t", distance: 0.1 })), hitPassage];
+      return measureQuestion(question(), passages, passages, 0.7, 100);
+    };
+    const noAnswer = measureQuestion(question({ id: "na", expectFile: null, expectContains: null }), [], [], 0.7, 100);
     const summary = summarizeResults([mk(1), mk(3), mk(null), noAnswer]);
     assert.equal(summary.questionCount, 4);
     assert.equal(summary.answerableCount, 3);
     assert.equal(summary.hitAt1, 1 / 3);
     assert.equal(summary.hitAt5, 2 / 3);
     assert.ok(Math.abs((summary.mrr ?? 0) - (1 + 1 / 3 + 0) / 3) < 1e-9, `mrr ${summary.mrr}`);
+    assert.equal(summary.hitVisible, 2 / 3, "the hitless question is not visible; the two hits were answered by the live search");
     assert.equal(summary.noAnswerCount, 1);
     assert.equal(summary.correctlyRejected, 1);
+    assert.equal(summary.errorCount, 0);
     assert.equal(summary.meanSearchMs, 100);
+  });
+
+  it("an errored question is excluded from every share and counted, not treated as a miss", () => {
+    const passages = [{ sourcePath: "agreement.md", content: "It ends on 31 December 2026.", distance: 0.2 }];
+    const hit = measureQuestion(question(), passages, passages, 0.7, 100);
+    const errored = erroredQuestionResult(question({ id: "q-err" }), "store timeout");
+    const erroredNoAnswer = erroredQuestionResult(question({ id: "na-err", expectFile: null, expectContains: null }), "store timeout");
+    const summary = summarizeResults([hit, errored, erroredNoAnswer]);
+    assert.equal(summary.questionCount, 3);
+    assert.equal(summary.errorCount, 2);
+    assert.equal(summary.answerableCount, 1, "the denominator is the measured questions alone");
+    assert.equal(summary.noAnswerCount, 0);
+    assert.equal(summary.hitAt1, 1, "the error is not a miss: the one measured question hit");
+    assert.equal(summary.hitVisible, 1);
+    assert.equal(summary.correctlyRejected, null, "no measured no-answer question");
+    assert.equal(summary.meanSearchMs, 100, "errored questions count no milliseconds");
   });
 
   it("empty input gives nulls, not NaN", () => {
@@ -117,22 +141,8 @@ describe("summarizeResults", () => {
     assert.equal(summary.questionCount, 0);
     assert.equal(summary.hitAt1, null);
     assert.equal(summary.mrr, null);
-  });
-});
-
-describe("what the threshold left out", () => {
-  const noAnswer = { id: "q", question: "q", expectFile: null, expectContains: null };
-
-  it("gives the best distance when nothing came back", () => {
-    const result = measureQuestion(noAnswer, [], 1, 5, 1.4);
-    assert.equal(result.bestDistance, 1.4);
-    assert.equal(result.correctlyRejected, true);
-  });
-
-  it("never turns a passed-on passage into a rejection", () => {
-    const result = measureQuestion(noAnswer, [{ sourcePath: "a.md", content: "x", distance: 0.5 }], 1, 5, 1.4);
-    assert.equal(result.bestDistance, 0.5);
-    assert.equal(result.correctlyRejected, false);
+    assert.equal(summary.hitVisible, null);
+    assert.equal(summary.errorCount, 0);
   });
 });
 

@@ -10,7 +10,7 @@ import { BuiltinEmbeddings } from "../src/embeddings/builtin.js";
 import { DEFAULT_BUILTIN_EMBEDDING_MODEL } from "../src/embeddings/models.js";
 import { config, MAX_RETRIEVAL_K, type ResolvedConfig } from "../src/config.js";
 import { HttpError } from "../src/http/errors.js";
-import { MAX_FILE_NAME_CHARS, MAX_LISTED_DOCUMENTS, MAX_PASSAGE_ID_CHARS, MAX_PASSAGE_RANGE_CHUNKS, MAX_READ_AROUND_CHUNKS, collectionFilePrefixes, collectionSummary, documentFileName, documentsResultForModel, parsePassageId, passageIdFor, quotedAdminText, readAroundForModel, searchResultForModel, toolError } from "../src/mcp/toolResults.js";
+import { MAX_CURSOR_CHARS, MAX_FILE_NAME_CHARS, MAX_LISTED_DOCUMENTS, MAX_PASSAGE_ID_CHARS, MAX_PASSAGE_RANGE_CHUNKS, MAX_READ_AROUND_CHUNKS, collectionFilePrefixes, collectionSummary, documentFileName, documentsResultForModel, parsePassageId, passageIdFor, quotedAdminText, readAroundForModel, searchResultForModel, toolError } from "../src/mcp/toolResults.js";
 import { buildNeighbourContext, NEIGHBOUR_WINDOW_MAX, neighbourChunkIndexes } from "../src/neighbours.js";
 import { RagQueryError, retrieveSources, type RetrievalResult } from "../src/rag.js";
 import { fakeVectorStoreAdapter } from "./helpers/fakeVectorStore.js";
@@ -487,16 +487,27 @@ describe("documentsResultForModel", () => {
     name, sizeBytes: 10, modifiedAt: "2026-12-19T00:00:00.000Z", supported: true, ocrNeed: null, ...extra,
   });
 
-  it("gives the documents sorted by file name, each with the four fields and nothing else", () => {
+  it("gives the documents sorted by file name, each with its fields and nothing else", () => {
     const shown = documentsResultForModel({ collectionId: "handbook", files: [doc("policies/leave.md"), doc("handbook.pdf")] });
     assert.deepEqual(shown, {
       collectionId: "handbook",
       fileCount: 2,
       documents: [
-        { file: "handbook.pdf", sizeBytes: 10, modifiedAt: "2026-12-19T00:00:00.000Z", ocrNeed: null },
-        { file: "policies/leave.md", sizeBytes: 10, modifiedAt: "2026-12-19T00:00:00.000Z", ocrNeed: null },
+        { file: "handbook.pdf", sizeBytes: 10, modifiedAt: "2026-12-19T00:00:00.000Z", ocrNeed: null, includeInSearch: true },
+        { file: "policies/leave.md", sizeBytes: 10, modifiedAt: "2026-12-19T00:00:00.000Z", ocrNeed: null, includeInSearch: true },
       ],
     }, "no absolute path, no supported flag: the handler lists only what the indexer reads");
+  });
+
+  it("flags a document an administrator took out of search instead of listing it as searchable", () => {
+    const shown = documentsResultForModel({
+      collectionId: "c",
+      files: [doc("policies/leave.md"), doc("handbook.pdf")],
+      hiddenNames: new Set(["policies/leave.md"]),
+    });
+    assert.equal(shown.documents[0]!.includeInSearch, true, "handbook.pdf first, searchable");
+    assert.equal(shown.documents[1]!.includeInSearch, false, "the hidden one flagged, by its raw name");
+    assert.equal(shown.fileCount, 2, "it is still the collection's document and stays listed");
   });
 
   it("folds a file name to one line and bounds it, as the setup samples fold the texts they quote", () => {
@@ -510,14 +521,76 @@ describe("documentsResultForModel", () => {
     assert.equal(shown.documents[0]!.file, "tab here.md", "and the result folds it too");
   });
 
-  it("leaves out documents beyond the bound and counts them, as the search result does with its text budget", () => {
+  it("pages a longer list: the first page carries the cursor the next one continues with", () => {
     assert.equal(MAX_LISTED_DOCUMENTS, 200);
     const files = ["a", "b", "c", "d"].map((name) => doc(`${name}.md`));
-    const shown = documentsResultForModel({ collectionId: "c", files, maxDocuments: 2 });
-    assert.deepEqual(shown.documents.map((entry) => entry.file), ["a.md", "b.md"], "sorted, the first two");
-    assert.equal(shown.fileCount, 4, "the total beyond the bound");
-    assert.equal(shown.omittedDocuments, 2);
-    assert.equal(shown.note, "2 more documents were left out to keep the result small; the list is sorted by file name.");
+    const first = documentsResultForModel({ collectionId: "c", files, maxDocuments: 2 });
+    assert.deepEqual(first.documents.map((entry) => entry.file), ["a.md", "b.md"], "sorted, the first two");
+    assert.equal(first.fileCount, 4, "the total the list being paged holds");
+    assert.equal(first.omittedDocuments, 2);
+    assert.ok(first.nextCursor, "the page ends here");
+    assert.match(first.note!, /nextCursor as `from`/, "the note says how to continue");
+
+    const second = documentsResultForModel({ collectionId: "c", files, maxDocuments: 2, cursor: first.nextCursor });
+    assert.deepEqual(second.documents.map((entry) => entry.file), ["c.md", "d.md"], "strictly after the cursor, nothing repeated or swallowed");
+    assert.equal(second.omittedDocuments, undefined, "the last page has no cursor");
+    assert.equal(second.fileCount, 4, "the size of the whole list on every page, not of what was left");
+    assert.equal(second.nextCursor, undefined);
+  });
+
+  it("a cursor whose own file is gone still continues where it left off", () => {
+    const files = ["a", "c", "d"].map((name) => doc(`${name}.md`));
+    const before = documentsResultForModel({ collectionId: "c", files: ["a", "b", "c"].map((name) => doc(`${name}.md`)), maxDocuments: 2 });
+    const shown = documentsResultForModel({ collectionId: "c", files, maxDocuments: 2, cursor: before.nextCursor });
+    assert.deepEqual(shown.documents.map((entry) => entry.file), ["c.md", "d.md"], "b.md deleted between calls: the keyset page is by sort order, not by position");
+  });
+
+  it("pages names that read the same on one line without swallowing any of them", () => {
+    // Two names of a server folder that differ only in what the one-line form strips or cuts.
+    const long = "x".repeat(MAX_FILE_NAME_CHARS);
+    for (const names of [["a\tb.md", "a b.md"], [`${long}1.md`, `${long}2.md`]]) {
+      const files = names.map((name, index) => doc(name, { sizeBytes: index }));
+      const first = documentsResultForModel({ collectionId: "c", files, maxDocuments: 1 });
+      const second = documentsResultForModel({ collectionId: "c", files, maxDocuments: 1, cursor: first.nextCursor });
+      assert.deepEqual([first, second].flatMap((page) => page.documents.map((entry) => entry.sizeBytes)).sort(), [0, 1]);
+      assert.equal(second.nextCursor, undefined);
+    }
+  });
+
+  it("keeps a raw name out of the cursor, bounds it whatever the name is, and refuses what is no cursor", () => {
+    const long = `${"ç\"".repeat(2000)}\n`;
+    const files = [doc(`${long}1.md`), doc(`${long}2.md`)];
+    const first = documentsResultForModel({ collectionId: "c", files, maxDocuments: 1 });
+    assert.match(first.nextCursor!, /^[A-Za-z0-9_-]+$/);
+    assert.ok(first.nextCursor!.length <= MAX_CURSOR_CHARS);
+    assert.ok(!Buffer.from(first.nextCursor!, "base64url").toString("utf8").includes("\n"));
+    for (const cursor of ["b.md", "", Buffer.from("[1,2]").toString("base64url")]) {
+      assert.throws(() => documentsResultForModel({ collectionId: "c", files, cursor }), /not a nextCursor/);
+    }
+  });
+
+  it("matches a folder as the search's `files` does: letter case and Turkish letters, word for word first", () => {
+    const files = [doc("Raporlar/İç/a.md"), doc("notlar/b.md"), doc("Notlar/c.md")];
+    const folded = documentsResultForModel({ collectionId: "c", files, folder: "raporlar/ic" });
+    assert.deepEqual(folded.documents.map((entry) => entry.file), ["Raporlar/İç/a.md"]);
+    const exact = documentsResultForModel({ collectionId: "c", files, folder: "Notlar" });
+    assert.deepEqual(exact.documents.map((entry) => entry.file), ["Notlar/c.md"], "the folder written so, not its namesake");
+    const root = documentsResultForModel({ collectionId: "c", files, folder: "/" });
+    assert.equal(root.fileCount, 3, "the root is the whole list");
+  });
+
+  it("narrows the list to one folder before paging it, with or without the trailing slash", () => {
+    const files = [doc("reports/2026/q1.pdf"), doc("reports/2026/q2.pdf"), doc("handbook.pdf")];
+    const shown = documentsResultForModel({ collectionId: "c", files, folder: "reports" });
+    assert.deepEqual(shown.documents.map((entry) => entry.file), ["reports/2026/q1.pdf", "reports/2026/q2.pdf"], "recursive, the folder's own documents only");
+    assert.equal(shown.fileCount, 2, "the count of the narrowed list");
+    const slashes = documentsResultForModel({ collectionId: "c", files, folder: "reports\\2026\\" });
+    assert.deepEqual(slashes.documents.map((entry) => entry.file), ["reports/2026/q1.pdf", "reports/2026/q2.pdf"], "backslashes and a trailing slash read the same");
+    const empty = documentsResultForModel({ collectionId: "c", files, folder: "archive/" });
+    assert.equal(empty.note, "No documents under archive/.");
+    const later = documentsResultForModel({ collectionId: "c", files: [doc("zzz"), doc("zzzz")], maxDocuments: 1 });
+    const pastEnd = documentsResultForModel({ collectionId: "c", files, cursor: later.nextCursor });
+    assert.equal(pastEnd.note, "No documents after this cursor.");
   });
 
   it("says when the collection holds no documents, and passes the OCR knowledge through", () => {

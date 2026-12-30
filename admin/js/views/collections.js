@@ -1,6 +1,6 @@
 import { adminCollectionUrl, apiRequest, normalizeError } from "../api.js";
 import { canAdminAction } from "../auth.js";
-import { appendChildren, clearNode, createEl, formatCount, formatDateTime, formatRelativeTime, getCollectionCardStatusBadge, getCollectionCardStatusNote, renderApiErrorContent, showErrorToast } from "../dom.js";
+import { appendChildren, clearNode, createEl, createRelativeTime, formatCount, formatDateTime, getCollectionCardStatusBadge, getCollectionCardStatusNote, renderApiErrorContent, showErrorToast } from "../dom.js";
 import { API, elements, state } from "../state.js";
 import { guardNavigation } from "../unsavedUi.js";
 import { normalizeAuditCollectionValues, renderAuditFilterControls } from "./audit.js";
@@ -140,11 +140,9 @@ export function renderCollections() {
         // The footer's glanceable facts. The index version once stood here too and never survived the width:
         // truncated after a few characters it was noise in every single card, and the inspector's technical
         // details carry it in full — so what remains is what one actually scans for.
-        const footer = createEl("div", "mt-4 flex items-center justify-between gap-2 border-t border-slate-100 pt-4 text-[10px] font-medium uppercase tracking-wider text-slate-500");
+        const footer = createEl("div", "mt-4 flex items-center justify-between gap-2 border-t border-slate-100 pt-4 group-hover:border-slate-200 text-[10px] font-medium uppercase tracking-wider text-slate-500");
         footer.appendChild(createEl("span", "", `Chunks: ${formatCount(collection.chunkCount)}`));
-        const updated = createEl("span", "", formatRelativeTime(collection.updatedAt));
-        if (collection.updatedAt) updated.title = `Updated ${formatDateTime(collection.updatedAt)}`;
-        footer.appendChild(updated);
+        footer.appendChild(createRelativeTime("span", "", collection.updatedAt, { titlePrefix: "Updated " }));
 
         appendChildren(card, [icon, statusBadge, statusNote, title, desc, source, footer]);
         grid.appendChild(card);

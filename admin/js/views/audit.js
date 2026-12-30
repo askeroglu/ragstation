@@ -1,6 +1,6 @@
 import { adminAuditLogUrl, apiRequest, normalizeError } from "../api.js";
 import { switchView } from "../dashboard.js";
-import { appendChildren, clearNode, createBadge, createCopyButton, createEl, formatDateTime, formatRelativeTime, getStatusColor, isRecord, renderApiErrorContent, shortId, stringifyForDisplay } from "../dom.js";
+import { appendChildren, clearNode, createBadge, createCopyButton, createEl, createRelativeTime, formatDateTime, getStatusColor, isRecord, renderApiErrorContent, shortId, stringifyForDisplay } from "../dom.js";
 import { capitalizeWord } from "../serverInfo.js";
 import { API, AUDIT_LOG_LIMIT, elements, loadTokens, state } from "../state.js";
 import { collectionNameById } from "./collections.js";
@@ -760,7 +760,11 @@ export function createAuditLogRow(record) {
 
     const timeCell = createEl("td", "px-4 py-4 align-top");
     timeCell.appendChild(createEl("div", "font-medium text-slate-700", formatDateTime(record?.timestamp)));
-    timeCell.appendChild(createEl("div", "mt-1 text-xs text-slate-500", formatRelativeTime(record?.timestamp)));
+    // The title is the stored ISO timestamp (UTC, milliseconds), which this line used to print: the value
+    // one compares with a server log.
+    const age = createRelativeTime("div", "mt-1 text-xs text-slate-500", record?.timestamp);
+    if (record?.timestamp) age.title = record.timestamp;
+    timeCell.appendChild(age);
     cells.push(timeCell);
 
     const collectionCell = createEl("td", "px-4 py-4 align-top");

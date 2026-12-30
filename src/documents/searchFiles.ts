@@ -146,7 +146,7 @@ function folderNamesOf(names: readonly string[]): string[] {
  * of its first match, as one folded file name matches one file — on a case-sensitive file system `Rapor/` and
  * `rapor/` can both exist, and a request that is neither must not search both.
  */
-function expandFolder(names: readonly string[], requested: string): string[] {
+export function expandFolder(names: readonly string[], requested: string): string[] {
   const wanted = requested.normalize("NFC");
   const exact = names.filter((name) => name.normalize("NFC").startsWith(wanted));
   if (exact.length > 0) return exact;

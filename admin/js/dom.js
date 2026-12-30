@@ -46,22 +46,45 @@ export async function copyToClipboard(text) {
 }
 
 /**
- * A small inline "Copy" button that copies the given text (the full id, not the shortened one on screen).
- * The feedback is a toast, like the copy buttons of the code samples: what was copied on success, and how to
- * do it by hand when the browser refuses. Used wherever an id is shown shortened — hovering the id gives the
- * title, but copying is what one actually does with an id.
+ * An element that says how long ago `value` was, with the exact time on its title. It remembers the value,
+ * so refreshRelativeTimes() can bring the words up to date: the lists redraw only when the server's answer
+ * changed, and "just now" would otherwise stand on an idle screen for hours.
  */
-export function createCopyButton(text, what, attrs = {}) {
-    const button = createButton(
+export function createRelativeTime(tag, className, value, { prefix = "", suffix = "", titlePrefix = "" } = {}) {
+    const node = createEl(tag, className, `${prefix}${formatRelativeTime(value)}${suffix}`);
+    if (value) {
+        node.title = `${titlePrefix}${formatDateTime(value)}`;
+        Object.assign(node.dataset, { relativeTime: value, prefix, suffix });
+    }
+    return node;
+}
+
+/** Rewrites the words of every createRelativeTime() element in place: nothing is redrawn, so focus stays. */
+export function refreshRelativeTimes(root = document) {
+    for (const node of root.querySelectorAll("[data-relative-time]")) {
+        const { relativeTime, prefix, suffix } = node.dataset;
+        node.textContent = `${prefix}${formatRelativeTime(relativeTime)}${suffix}`;
+    }
+}
+
+/**
+ * A small inline "Copy" button that copies the given text (the full id, not the shortened one on screen).
+ * The feedback is a toast, like the copy buttons of the code samples. A browser that refuses gets the full id
+ * in the toast: the screen shows only its start, so there is nothing else to select. Used wherever an id is
+ * shown shortened — hovering the id gives the title, but copying is what one actually does with an id.
+ */
+export function createCopyButton(text, what) {
+    return createButton(
         "Copy",
-        attrs.className || "text-[11px] font-medium text-indigo-600 hover:text-indigo-800",
+        "text-[11px] font-medium text-indigo-600 hover:text-indigo-800",
         async () => {
-            if (await copyToClipboard(text)) showToast(`${what} copied.`, "success");
-            else showToast("Could not copy: select the text and copy it by hand.", "error");
+            const name = `${what.charAt(0).toUpperCase()}${what.slice(1)}`;
+            if (await copyToClipboard(text)) showToast(`${name} copied.`, "success");
+            else showToast(`Could not copy. ${name}: ${text}`, "error", { durationMs: 20000 });
         },
-        { title: attrs.title || `Copy the ${what}` },
+        // Every button reads "Copy": the accessible name says which id each one copies.
+        { title: `Copy the ${what}`, ariaLabel: `Copy the ${what} ${text}` },
     );
-    return button;
 }
 
 export function isRecord(value) {
