@@ -471,7 +471,7 @@ paths:
         `passageId`, at most 10 per side within the same 20,000-character budget; an id wider than the widest
         passage a search can issue is refused like an unknown one, and the index is not read for it),
         `ragstation_read_document_part` (one run of one document in file order — a span of pages, one section
-        or the document from its beginning — as continuous text, at most 20,000 characters and 48 chunks an
+        or the document from its beginning — as continuous text, about 20,000 characters and at most 48 chunks an
         answer, continued with its continuationPassageId when the part is longer; the read matches nothing:
         it follows the file's own order in the index, a section path that repeats is read at its first place only,
         and a document taken out of search is not read),

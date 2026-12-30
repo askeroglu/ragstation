@@ -756,6 +756,20 @@ describe("readDocumentPartForModel", () => {
     assert.equal(calls, 3);
   });
 
+  it("says a long document may have no such section, not that the part was read to its end", async () => {
+    const chunks = Array.from({ length: MAX_SECTION_SCAN_CHUNKS + 10 }, (_, index) =>
+      partChunk(index, manual, `p${index}`, { section: "Body" }));
+    const read = (after?: number) => readDocumentPartForModel({
+      collection, file: "manual.pdf", storedPaths: [manual], window: { section: "No such heading" }, anchor: 0,
+      ...(after === undefined ? {} : { after }), fetchChunks: fetcher(chunks),
+    });
+    assert.ok((await read()).continuationPassageId);
+    const last = await read(MAX_SECTION_SCAN_CHUNKS - 1);
+    assert.equal(last.content, "");
+    assert.equal(last.continuationPassageId, undefined);
+    assert.match(last.note ?? "", /may have no such section/);
+  });
+
   it("applies a section and pages together", async () => {
     const chunks = [1, 2, 3, 4].map((page) => partChunk(page - 1, manual, `page-${page}`, { pageNumber: page, section: page < 3 ? "A" : "B" }));
     assert.equal((await read(chunks, { window: { section: "B", pageStart: 4 } })).content, "page-4");

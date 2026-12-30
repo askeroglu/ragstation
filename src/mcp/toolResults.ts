@@ -805,7 +805,8 @@ export async function readDocumentPartForModel(input: {
 
   if (kept.length === 0) {
     const windowed = window.pageStart !== undefined || window.pageEnd !== undefined || window.section !== undefined;
-    const note = input.after !== undefined
+    // Only a continuation from inside the part has read it; one from before it (a section still looked for) has not.
+    const note = input.after !== undefined && belongs(input.after)
       ? "Nothing of this document follows that passage; the part is read to its end."
       : windowed
         ? "No passage of this document is in that part of it. The document may not reach those pages, may not carry page numbers at all (only the paged formats do), or may have no such section."
