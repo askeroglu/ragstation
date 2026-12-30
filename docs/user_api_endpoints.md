@@ -6,7 +6,7 @@ This file documents the endpoints that third-party user-facing frontends will us
 
 - All current API routes are versioned.
 - Public RAG routes live under `/v1/rag`.
-- Health and root introspection routes live at `/`, `/health`, and `/ready`.
+- Health and root introspection routes live at `/`, `/health`, `/ready`, and `/openapi.yaml`.
 - Legacy `/rag/query` and `/rag/retrieve` endpoints intentionally return `404`.
 
 ## Request Headers
@@ -66,6 +66,7 @@ Example response:
   "endpoints": {
     "health": "/health",
     "ready": "/ready",
+    "openapi": "/openapi.yaml",
     "adminCollections": "/v1/admin/collections",
     "collections": "/v1/rag/collections",
     "query": "/v1/rag/collections/:collectionId/query",
@@ -215,6 +216,14 @@ The chat LLM check is a free, cached (30 s per service) `GET {baseUrl}/models` r
 Embeddings are not part of `/ready` (there is no default embedding to check); each collection's embedding is checked by its collection `/ready` (`modelAvailability`; the check and its codes are described there; a passing check is `EMBEDDING_MODEL_READY`). The API key is never returned.
 
 Use `/ready` for deployment, operations, and environment diagnostics (more in [operations.md](./operations.md#health-and-readiness)). `blockers` and `warnings` describe capability readiness, while `operationalAlerts` and `operations` provide aggregate queue, cleanup, and runtime context. For collection-specific frontend state, use `GET /v1/rag/collections/:collectionId/ready`.
+
+### `GET /openapi.yaml`
+
+The OpenAPI description of this server's own API, as `application/yaml`. It is the `docs/openapi.yaml` that ships with the code — the same file [openapi.yaml](./openapi.yaml) in the repository, read from next to the server's code, so it is there the same way whether the server runs with `npm run dev`, with `npm start` after `npm run build`, or in the Docker image — and it is the file the route-coverage test keeps in step with the routes the code registers, so what it describes is what this server answers.
+
+It is public, like `GET /`, `GET /health` and `GET /ready`: no access key and no admin session, whatever the *Public API needs an access key* setting says; the file discloses nothing the public repository does not. It is not rate limited and leaves no audit-log row, as those three do not. Like them it sends no CORS headers, so a page on another origin reads it through its own origin rather than straight from the server.
+
+The file ships with the code, so its absence means a broken deployment; the route then answers `500 INTERNAL_ERROR`, without naming a path of the machine.
 
 ## Public Collection DTO
 

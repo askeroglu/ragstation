@@ -90,6 +90,21 @@ paths:
                   - $ref: "#/components/schemas/ReadySummary"
                   - $ref: "#/components/schemas/ReadyDetailsResponse"
                   - $ref: "#/components/schemas/ReadyAnonymousResponse"
+  /openapi.yaml:
+    get:
+      tags: [System]
+      operationId: getOpenApiSpec
+      summary: This OpenAPI description, as the server runs it
+      description: >-
+        The same docs/openapi.yaml the route-coverage test keeps in step with the routes the code registers,
+        so what is served here cannot drift from what the server does. Public, like /health and /ready.
+      responses:
+        "200":
+          description: The OpenAPI description of this API
+          content:
+            application/yaml:
+              schema:
+                type: string
   /v1/rag/collections:
     get:
       tags: [Public RAG]
@@ -3817,11 +3832,13 @@ components:
           type: string
         endpoints:
           type: object
-          required: [health, ready, adminCollections, collections, query, retrieve]
+          required: [health, ready, openapi, adminCollections, collections, query, retrieve]
           properties:
             health:
               type: string
             ready:
+              type: string
+            openapi:
               type: string
             adminCollections:
               type: string
