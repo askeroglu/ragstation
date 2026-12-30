@@ -1,5 +1,5 @@
 import { canAdminAction } from "./auth.js";
-import { clearNode } from "./dom.js";
+import { clearNode, refreshRelativeTimes } from "./dom.js";
 import { syncViewHelp } from "./help.js";
 import { pollWatchedJobs } from "./jobWatch.js";
 import { applyRoute, leaveLoginAddress, recordRoute } from "./router.js";
@@ -59,6 +59,11 @@ export function startDashboardPolling() {
     dashboardPollingHandles.push(setInterval(() => {
         if (!document.hidden && state.currentView === "retrieval-models" && hasDownloadingLocalModel()) void loadLocalModels({ quiet: true });
     }, 5000));
+
+    // "5 min ago" grows old on a screen whose data did not change.
+    dashboardPollingHandles.push(setInterval(() => {
+        if (!document.hidden) refreshRelativeTimes();
+    }, 30000));
 
     // Followed jobs are checked whatever is on screen, so their end is announced.
     dashboardPollingHandles.push(setInterval(() => {

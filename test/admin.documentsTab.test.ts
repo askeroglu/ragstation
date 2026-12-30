@@ -195,6 +195,7 @@ type DocumentsTab = {
   stopUploadsInFlight(): void;
   uploadCollectionDocuments(files: File[]): Promise<void>;
   renderCollectionFiles(): void;
+  bindDocumentsTabEvents(): void;
 };
 
 let tab: DocumentsTab;
@@ -580,5 +581,76 @@ describe("the Documents tab", () => {
     await openFiles("beta");
     assert.equal(panel.state.files.sortKey, null, "the next collection starts in the API's own order");
     assert.equal(panel.state.files.filterText, "", "and unfiltered");
+  });
+
+  it("keeps the keyboard on the sort button it was on when the table is drawn again", async () => {
+    await openFilesForSorting();
+    const document = globals.document as { activeElement: unknown; createElement: () => StubNode };
+    const create = document.createElement;
+    const focused: string[] = [];
+    document.createElement = () => {
+      const node = create() as StubNode & { dataset: Record<string, string>; focus(): void };
+      node.focus = () => focused.push(node.dataset.sortKey ?? "");
+      return node;
+    };
+    try {
+      document.activeElement = { dataset: { sortKey: "size" } };
+      tab.renderCollectionFiles();
+    } finally {
+      document.createElement = create;
+      document.activeElement = null;
+    }
+    assert.deepEqual(focused, ["size"]);
+  });
+
+  it("still says what was removed from the folder when the filter matches nothing", async () => {
+    panel.state.selectedCollection = COLLECTIONS.alpha;
+    filesResponse = {
+      collectionId: "alpha",
+      writable: false,
+      sourceFolder: "handbook",
+      totalBytes: 10,
+      files: [{ name: "kept.txt", sizeBytes: 10, supported: true, modifiedAt: null, ocrNeed: null }],
+      folderIndex: { status: "changes_pending", pending: { added: [], changed: [], removed: ["gone.txt"] } },
+    };
+    tab.resetFilesTab();
+    await tab.loadCollectionFiles();
+    panel.state.files.filterText = "no such document";
+    tab.renderCollectionFiles();
+    assert.match(textOf(panel.elements.filesList), /Removed from the folder, still in the index: gone\.txt/);
+  });
+
+  it("takes the notice of a failed refresh away once a load goes through", async () => {
+    await openFilesForSorting();
+    const realFetch = globals.fetch;
+    globals.fetch = async () => Promise.reject(new Error("offline"));
+    try {
+      await tab.loadCollectionFiles({ quiet: true });
+    } finally {
+      globals.fetch = realFetch;
+    }
+    assert.match(panel.elements.filesUploadStatus.textContent, /Could not refresh the documents/);
+    await tab.loadCollectionFiles();
+    assert.equal(panel.elements.filesUploadStatus.textContent, "");
+  });
+
+  it("clears the filter on Escape and keeps that press from the inspector around it", async () => {
+    await openFilesForSorting();
+    const search = panel.elements.filesSearch as StubNode & Record<string, unknown>;
+    let keydown: ((event: unknown) => void) | undefined;
+    search.addEventListener = (type: string, listener: (event: unknown) => void) => {
+      if (type === "keydown") keydown = listener;
+    };
+    tab.bindDocumentsTabEvents();
+    search.value = "zeta";
+    panel.state.files.filterText = "zeta";
+    let stopped = 0;
+    const press = () => keydown?.({ key: "Escape", target: search, preventDefault: () => {}, stopPropagation: () => stopped++ });
+    press();
+    assert.equal(search.value, "");
+    assert.equal(panel.state.files.filterText, "");
+    assert.equal(stopped, 1);
+    press();
+    assert.equal(stopped, 1, "with nothing typed, Escape reaches the inspector");
   });
 });

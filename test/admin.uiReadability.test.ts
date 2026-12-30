@@ -19,6 +19,7 @@ type StubNode = {
   type: string;
   checked: boolean;
   dataset: Record<string, string>;
+  ariaLabel?: string;
 };
 
 function stubElement(): StubNode {
@@ -43,7 +44,9 @@ function stubElement(): StubNode {
     node.children = node.children.filter((item) => item !== child);
     node.firstChild = node.children[0] ?? null;
   };
-  extra.setAttribute = () => {};
+  extra.setAttribute = (name: string, value: string) => {
+    if (name === "aria-label") node.ariaLabel = value;
+  };
   extra.querySelectorAll = () => [];
   extra.contains = () => false;
   extra.addEventListener = () => {};
@@ -71,6 +74,9 @@ globals.clearTimeout = () => {};
 
 const dom = (await import(new URL("../admin/js/dom.js", import.meta.url).href)) as {
   formatRelativeTime(value: unknown): string;
+  createRelativeTime(tag: string, className: string, value: unknown, options?: Record<string, string>): StubNode;
+  refreshRelativeTimes(root: { querySelectorAll(selector: string): StubNode[] }): void;
+  createCopyButton(text: string, what: string): StubNode;
 };
 const documents = (await import(new URL("../admin/js/views/documents.js", import.meta.url).href)) as {
   sortFiles(files: unknown[], key: string | null, direction: number): any[];
@@ -201,5 +207,76 @@ describe("the audit log's correlation cell", () => {
   it("reads '-'" + " when the row carries no correlation at all", () => {
     const bare = audit.createAuditLogRow({ timestamp: new Date().toISOString(), operation: "admin_sign_in", status: "succeeded" });
     assert.ok(!flatten(bare).some((node) => node.href.includes("#/jobs/")));
+  });
+});
+
+describe("createRelativeTime", () => {
+  it("brings the words up to date in place, without the list being drawn again", () => {
+    const realNow = Date.now;
+    const value = new Date(realNow()).toISOString();
+    const node = dom.createRelativeTime("div", "", value, { prefix: "Finished: " });
+    assert.equal(textOf(node), "Finished: just now");
+    try {
+      Date.now = () => realNow() + 10 * 60000;
+      dom.refreshRelativeTimes({ querySelectorAll: () => [node] });
+    } finally {
+      Date.now = realNow;
+    }
+    assert.equal(node.textContent, "Finished: 10 min ago");
+  });
+});
+
+describe("the copy button", () => {
+  it("names the id it copies, and shows the full id when the browser refuses", async () => {
+    const realNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    Object.defineProperty(globalThis, "navigator", { value: { clipboard: { writeText: async () => Promise.reject(new Error("denied")) } }, configurable: true });
+    const state = (await import(new URL("../admin/js/state.js", import.meta.url).href)) as { elements: { toastContainer: StubNode } };
+    let click: (() => Promise<void>) | undefined;
+    const create = (globals.document as { createElement: () => StubNode }).createElement;
+    (globals.document as Record<string, unknown>).createElement = () => {
+      const node = stubElement() as StubNode & Record<string, unknown>;
+      node.addEventListener = (type: string, listener: () => Promise<void>) => {
+        if (type === "click") click ??= listener;
+      };
+      Object.assign(node, { classList: { add: () => {} } });
+      node.append = (...children: StubNode[]) => node.children.push(...children);
+      return node;
+    };
+    try {
+      const button = dom.createCopyButton("job-1234567890abcdef", "job id");
+      assert.equal(button.ariaLabel, "Copy the job id job-1234567890abcdef");
+      await click?.();
+    } finally {
+      (globals.document as Record<string, unknown>).createElement = create;
+      if (realNavigator) Object.defineProperty(globalThis, "navigator", realNavigator);
+    }
+    assert.match(textOf(state.elements.toastContainer), /Could not copy\. Job id: job-1234567890abcdef/);
+  });
+});
+
+describe("the documents filter and sort, on awkward names and values", () => {
+  it("matches across the Turkish i and across composed and decomposed letters", () => {
+    const files = [{ name: "INVOICE.pdf" }, { name: "\u0130zmir.txt" }, { name: "s\u0327art.txt" }];
+    assert.deepEqual(documents.filterFilesByName(files, "inv").map((f) => f.name), ["INVOICE.pdf"]);
+    assert.deepEqual(documents.filterFilesByName(files, "izmir").map((f) => f.name), ["\u0130zmir.txt"]);
+    assert.deepEqual(documents.filterFilesByName(files, "\u015fart").map((f) => f.name), ["s\u0327art.txt"]);
+  });
+
+  it("puts an unreadable date last in both directions", () => {
+    const files = [
+      { name: "bad", modifiedAt: "not a date" },
+      { name: "new", modifiedAt: "2024-01-02T00:00:00Z" },
+      { name: "old", modifiedAt: "2024-01-01T00:00:00Z" },
+    ];
+    assert.deepEqual(documents.sortFiles(files, "modified", 1).map((f) => f.name), ["old", "new", "bad"]);
+    assert.deepEqual(documents.sortFiles(files, "modified", -1).map((f) => f.name), ["new", "old", "bad"]);
+  });
+});
+
+describe("Escape and the job detail", () => {
+  it("closes it only on the Jobs view, where it is on screen", async () => {
+    const { readFile } = await import("node:fs/promises");
+    const main = await readFile(new URL("../admin/js/main.js", import.meta.url), "utf8");
+    assert.match(main, /state\.currentView === "jobs" && state\.jobDetailId/);
   });
 });

@@ -1,7 +1,7 @@
 import { adminCollectionFileContentUrl, adminCollectionFilesUrl, adminMutationRequest, adminUploadRequest, apiRequest, normalizeError } from "../api.js";
 import { canAdminAction } from "../auth.js";
 import { confirmDialog } from "../dialog.js";
-import { SLOW_SERVER_TEXT, appendChildren, appendText, clearNode, createBadge, createButton, createEl, formatBytes, formatCount, formatDateTime, formatRelativeTime, showErrorToast, showToast, startSlowNotice } from "../dom.js";
+import { SLOW_SERVER_TEXT, appendChildren, appendText, clearNode, createBadge, createButton, createEl, createRelativeTime, formatBytes, formatCount, formatDateTime, setButtonLoading, showErrorToast, showToast, startSlowNotice } from "../dom.js";
 import { describeUploadLimits } from "../serverInfo.js";
 import { elements, state } from "../state.js";
 import { watchJob } from "../jobWatch.js";
@@ -28,9 +28,18 @@ function needsOcr(file) {
  * looking for a file knows of it.
  */
 export function filterFilesByName(files, text) {
-    const needle = (text || "").trim().toLocaleLowerCase();
+    const needle = foldName((text || "").trim());
     if (!needle) return files;
-    return files.filter((file) => (file.name || "").toLocaleLowerCase().includes(needle));
+    return files.filter((file) => foldName(file.name || "").includes(needle));
+}
+
+/**
+ * A name as the filter compares it: any case, and composed or decomposed letters alike (a name uploaded from
+ * a Mac arrives decomposed). The dotted and dotless Turkish i all count as "i": lower-casing by the browser's
+ * locale would make "inv" miss "INVOICE" on a Turkish screen, and the default one "izmir" miss "\u0130zmir".
+ */
+function foldName(value) {
+    return value.toLowerCase().normalize("NFD").replace(/i\u0307/g, "i").replace(/\u0131/g, "i").normalize("NFC");
 }
 
 /**
@@ -44,14 +53,16 @@ export function sortFiles(files, key, direction) {
     const dir = direction === -1 ? -1 : 1;
     const value = (file) => {
         if (key === "size") return file.sizeBytes;
-        if (key === "modified") return file.modifiedAt ? new Date(file.modifiedAt).getTime() : null;
+        // An unreadable date counts as missing: NaN compares with nothing and would scramble the order.
+        if (key === "modified") return file.modifiedAt ? (new Date(file.modifiedAt).getTime() || null) : null;
         return file.name;
     };
     const compare = (a, b) => {
         const va = value(a);
         const vb = value(b);
-        if (va === null || va === undefined) return 1;
-        if (vb === null || vb === undefined) return -1;
+        const noA = va === null || va === undefined;
+        const noB = vb === null || vb === undefined;
+        if (noA || noB) return noA - noB;
         if (key === "name") return String(va).localeCompare(String(vb)) * dir;
         return (va === vb ? 0 : va < vb ? -1 : 1) * dir;
     };
@@ -169,6 +180,8 @@ export async function loadCollectionFiles({ quiet = false } = {}) {
             state.files.slow = false;
             const changed = JSON.stringify([state.files.data, state.files.error ? normalizeError(state.files.error).message : null]) !== before;
             if (!quiet || changed) renderCollectionFiles();
+            // A load that went through takes the notice of an earlier failed one away.
+            if (!state.files.error && !state.files.uploading) setFilesUploadStatus("");
             // Kept on screen after a failed refresh: say so, and when the list was loaded.
             if (state.files.error && state.files.data) {
                 setFilesUploadStatus(`Could not refresh the documents (${normalizeError(state.files.error).message}). Showing the list loaded at ${formatDateTime(state.files.loadedAt)}.`);
@@ -264,6 +277,8 @@ export function renderCollectionFiles() {
     const files = state.files || {};
     const data = files.data;
     const canManage = canAdminAction("manageDocuments");
+    // The sort buttons are drawn again with the table: remember which one the keyboard is on.
+    const focusedSort = document.activeElement?.dataset?.sortKey;
     clearNode(elements.filesList);
     clearNode(elements.filesRejected);
     elements.filesRejected.classList.add("hidden");
@@ -342,14 +357,10 @@ export function renderCollectionFiles() {
     }
 
     const visibleFiles = sortFiles(filterFilesByName(data.files, state.files.filterText), state.files.sortKey, state.files.sortDirection);
-    if (visibleFiles.length === 0) {
-        elements.filesList.appendChild(createEl("p", "text-sm text-slate-500 italic", `No document's name carries "${state.files.filterText.trim()}".`));
-        return;
-    }
-
     const summaryText = visibleFiles.length === fileCount
         ? `${formatCount(fileCount)} files · ${formatBytes(data.totalBytes)}`
         : `${formatCount(visibleFiles.length)} of ${formatCount(fileCount)} files`;
+    // A live region would have to outlive the redraw, so the count is not announced; it is read in place.
     elements.filesList.appendChild(createEl("p", "text-xs text-slate-500", summaryText));
 
     // Files this collection cannot search because its OCR is off. What a file needs is the documents API's answer
@@ -368,6 +379,7 @@ export function renderCollectionFiles() {
     // The columns are the sort keys; a click sorts ascending, a second click flips the direction, a click on
     // another column starts it ascending. The arrow marks the column the list is sorted by — without it one
     // could not tell the API's own order from a sorted one that happens to look like it.
+    let sortButtonToFocus = null;
     const columns = [
         { label: "Name", key: "name" },
         { label: "Size", key: "size" },
@@ -380,9 +392,16 @@ export function renderCollectionFiles() {
             appendText(th, column.label);
         } else {
             const active = state.files.sortKey === column.key;
-            const arrow = active ? (state.files.sortDirection === 1 ? " ▲" : " ▼") : "";
-            const button = createEl("button", `uppercase${active ? " text-indigo-600" : " hover:text-slate-700"}`, column.label + arrow);
+            const button = createEl("button", `uppercase${active ? " text-indigo-600" : " hover:text-slate-700"}`, column.label);
             button.type = "button";
+            button.dataset.sortKey = column.key;
+            if (active) {
+                // For the eye only: a screen reader has aria-sort on the column.
+                const arrow = createEl("span", "", state.files.sortDirection === 1 ? " ▲" : " ▼");
+                arrow.setAttribute("aria-hidden", "true");
+                button.appendChild(arrow);
+            }
+            if (focusedSort === column.key) sortButtonToFocus = button;
             button.title = active && state.files.sortDirection === 1 ? "Sorted ascending: click to flip" : active ? "Sorted descending: click to flip" : `Sort by ${column.label.toLowerCase()}`;
             button.addEventListener("click", () => {
                 if (state.files.sortKey === column.key) state.files.sortDirection = state.files.sortDirection === 1 ? -1 : 1;
@@ -427,9 +446,7 @@ export function renderCollectionFiles() {
         }
         row.appendChild(nameCell);
         row.appendChild(createEl("td", `px-3 py-2 text-slate-500 whitespace-nowrap${dimmed}`, formatBytes(file.sizeBytes)));
-        const modifiedCell = createEl("td", `px-3 py-2 text-slate-500 whitespace-nowrap${dimmed}`, formatRelativeTime(file.modifiedAt));
-        if (file.modifiedAt) modifiedCell.title = formatDateTime(file.modifiedAt);
-        row.appendChild(modifiedCell);
+        row.appendChild(createRelativeTime("td", `px-3 py-2 text-slate-500 whitespace-nowrap${dimmed}`, file.modifiedAt));
         const actionCell = createEl("td", "px-3 py-2 text-right whitespace-nowrap");
         // Open: the document itself in a new browser tab (the route streams the file with its own security
         // headers — inline for PDF/PNG/JPEG/TXT/MD, a download for everything else). Every role that may
@@ -466,7 +483,12 @@ export function renderCollectionFiles() {
     });
     table.appendChild(body);
     wrapper.appendChild(table);
-    elements.filesList.appendChild(wrapper);
+    if (visibleFiles.length === 0) {
+        elements.filesList.appendChild(createEl("p", "text-sm text-slate-500 italic", `No document's name carries "${state.files.filterText.trim()}".`));
+    } else {
+        elements.filesList.appendChild(wrapper);
+        sortButtonToFocus?.focus();
+    }
     if (pendingRemoved.length > 0) {
         elements.filesList.appendChild(createEl("p", "mt-3 text-xs text-slate-600", `Removed from the folder, still in the index: ${pendingRemoved.join(", ")}`));
     }
@@ -787,5 +809,21 @@ export function bindDocumentsTabEvents() {
         state.files.filterText = event.target.value;
         renderCollectionFiles();
     });
-    elements.filesRefresh?.addEventListener("click", () => loadCollectionFiles());
+    // Escape with a filter typed clears the filter; it must not also close the inspector around it.
+    elements.filesSearch?.addEventListener("keydown", (event) => {
+        if (event.key !== "Escape" || !event.target.value) return;
+        event.preventDefault();
+        event.stopPropagation();
+        event.target.value = "";
+        state.files.filterText = "";
+        renderCollectionFiles();
+    });
+    elements.filesRefresh?.addEventListener("click", async () => {
+        setButtonLoading(elements.filesRefresh, true, "Refreshing...");
+        try {
+            await loadCollectionFiles();
+        } finally {
+            setButtonLoading(elements.filesRefresh, false);
+        }
+    });
 }
