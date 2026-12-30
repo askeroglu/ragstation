@@ -1,4 +1,6 @@
 import { z } from "zod";
+import { builtinEmbeddingModelIds, getBuiltinEmbeddingModelSpec } from "./embeddings/models.js";
+import { builtinRerankModelIds, getBuiltinRerankModelSpec } from "./reranking/models.js";
 import {
   DISTANCE_METRICS,
   MAX_RETRIEVAL_K,
@@ -27,6 +29,10 @@ export type SettingDefinition = {
   min?: number;
   max?: number;
   options?: readonly string[];
+  /** Options that change while the server runs (models added under Retrieval models): evaluated per response. */
+  dynamicOptions?: () => readonly string[];
+  /** What the empty option ("") of a choice means, e.g. "No reranker". */
+  emptyOptionLabel?: string;
   /** May be empty (null): the provider's default, or no limit. */
   optional?: boolean;
   schema: z.ZodTypeAny;
@@ -148,6 +154,22 @@ export const SETTING_DEFINITIONS: readonly SettingDefinition[] = [
     label: "Distance metric",
     description: "How the vector store measures distance (l2, cosine or ip); fixed for a collection's index.",
     schema: z.enum(DISTANCE_METRICS),
+  },
+  {
+    key: "defaultEmbeddingModel", group: "collections", type: "choice",
+    label: "Embedding model",
+    description: "The embedding model a new collection starts with when its form does not choose one. Only models that run inside the server (the built-in one and models added under Retrieval models); embedding services are chosen per collection. Changing the embedding of a collection always means a re-index, the default only applies at creation.",
+    dynamicOptions: () => ["", ...builtinEmbeddingModelIds()],
+    emptyOptionLabel: "The built-in default",
+    schema: z.string().trim().max(300),
+  },
+  {
+    key: "defaultRerankModel", group: "collections", type: "choice",
+    label: "Reranker",
+    description: "The reranker a new collection starts with when its form does not choose one. Reranking is query-time only, so the default never means a re-index; a collection can switch its own off at any time.",
+    dynamicOptions: () => ["", ...builtinRerankModelIds()],
+    emptyOptionLabel: "No reranker",
+    schema: z.string().trim().max(300),
   },
   {
     key: "temperature", group: "answers", type: "number", min: 0, max: 2, optional: true,
@@ -296,6 +318,26 @@ export function validateSettingsChange(current: SettingValues, change: Record<st
   if (issues.length === 0 && (next.chunkOverlap as number) >= (next.chunkSize as number)) {
     issues.push({ key: "chunkOverlap", message: `must be smaller than the chunk size (${next.chunkSize})` });
   }
+  // The model defaults must name a model the server knows. The zod shape check cannot say so, and it must not:
+  // effectiveSettings runs at startup before the catalog of added models loads, and a strict schema would drop a
+  // valid stored value there. Saving is strict instead (the catalog is loaded by then) — but only for the keys
+  // being changed: a model removed later must not block saving every other setting (creation falls back instead,
+  // src/http/collectionValidation.ts).
+  if (issues.length === 0) {
+    const changedKeys = new Set(changes.map((change) => change.key));
+    if (changedKeys.has("defaultEmbeddingModel")) {
+      const embeddingDefault = next.defaultEmbeddingModel as string;
+      if (embeddingDefault !== "" && !getBuiltinEmbeddingModelSpec(embeddingDefault)) {
+        issues.push({ key: "defaultEmbeddingModel", message: `unknown embedding model "${embeddingDefault}"` });
+      }
+    }
+    if (changedKeys.has("defaultRerankModel")) {
+      const rerankDefault = next.defaultRerankModel as string;
+      if (rerankDefault !== "" && !getBuiltinRerankModelSpec(rerankDefault)) {
+        issues.push({ key: "defaultRerankModel", message: `unknown reranker model "${rerankDefault}"` });
+      }
+    }
+  }
   if (issues.length > 0) throw new SettingsValidationError(issues);
   return changes;
 }
@@ -319,6 +361,8 @@ export function applySettings(runtimeConfig: ResolvedConfig, values: SettingValu
     retrievalDistanceThreshold: values.retrievalDistanceThreshold,
     hybridSearch: values.hybridSearch,
     neighbourPassages: values.neighbourPassages,
+    defaultEmbeddingModel: values.defaultEmbeddingModel,
+    defaultRerankModel: values.defaultRerankModel,
     timeoutMs: values.stepTimeoutMs,
   };
   runtimeConfig.chunkSize = values.chunkSize;
@@ -371,6 +415,8 @@ export function describeSettings(stored: StoredSetting[]) {
           ...(definition.min !== undefined ? { min: definition.min } : {}),
           ...(definition.max !== undefined ? { max: definition.max } : {}),
           ...(definition.options ? { options: [...definition.options] } : {}),
+          ...(definition.dynamicOptions ? { options: [...definition.dynamicOptions()] } : {}),
+          ...(definition.emptyOptionLabel ? { emptyOptionLabel: definition.emptyOptionLabel } : {}),
           optional: Boolean(definition.optional),
           value,
           default: SETTING_DEFAULTS[definition.key],

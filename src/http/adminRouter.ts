@@ -28,6 +28,8 @@ import { collectionCreateSchema, collectionUpdateSchema } from "./collectionSche
 import {
   assertChunkSettings,
   buildCreateCollectionInput,
+  effectiveDefaultEmbeddingModel,
+  effectiveDefaultRerankModel,
   buildCreateValidationDraft,
   buildUpdateValidationDraft,
   validateCollectionDraft,
@@ -653,10 +655,13 @@ export function createAdminRouter(deps: AppDependencies, runtimeConfig: Resolved
         ocrLanguages: [...DEFAULT_OCR_LANGUAGES],
         jsonMapping: { ...DEFAULT_JSON_MAPPING, metadataFields: null },
       },
-      // The embedding of a NEW collection that names none: the built-in model. Others come from /embedding-services.
+      // The embedding of a NEW collection that names none: the server-wide default (the setting, New collections),
+      // or the built-in model when none is configured. Others come from /embedding-services.
       modelDefaults: {
         embeddingProvider: defaultEmbeddingTarget().provider,
-        embeddingModel: defaultEmbeddingTarget().model,
+        embeddingModel: effectiveDefaultEmbeddingModel(runtimeConfig),
+        // The reranker a new collection starts with when its form chooses none ("" = no default: no reranker).
+        rerankModel: effectiveDefaultRerankModel(runtimeConfig) ?? "",
       },
     };
   }

@@ -6217,14 +6217,19 @@ components:
         modelDefaults:
           type: object
           description: >-
-            The embedding a NEW collection gets when it names none: the built-in model. Existing
-            collections keep their own stored provider and model.
-          required: [embeddingProvider, embeddingModel]
+            The embedding and the reranker a NEW collection gets when it names none: the server-wide
+            defaults (the settings defaultEmbeddingModel / defaultRerankModel, New collections), or
+            the built-in embedding model and no reranker when none is configured. Existing collections
+            keep their own stored provider, model and reranker.
+          required: [embeddingProvider, embeddingModel, rerankModel]
           properties:
             embeddingProvider:
               $ref: "#/components/schemas/EmbeddingProvider"
             embeddingModel:
               type: string
+            rerankModel:
+              type: string
+              description: The default reranker of a new collection; empty = no default (no reranker).
     CollectionValidationIssue:
       type: object
       required: [code, message]
@@ -7356,6 +7361,8 @@ components:
             - distanceMetric
             - hybridSearch
             - neighbourPassages
+            - defaultEmbeddingModel
+            - defaultRerankModel
             - temperature
             - maxTokens
             - maxContextTokens
@@ -7382,6 +7389,12 @@ components:
           type: array
           items:
             type: string
+          description: >-
+            The choices of a choice setting. For the model defaults the server fills this list live
+            (models added under Retrieval models join it), so a client never keeps its own copy.
+        emptyOptionLabel:
+          type: string
+          description: What the empty option ("") of a choice means, e.g. "No reranker".
         optional:
           type: boolean
           description: True when the value may be empty (null), which means the provider's default or no limit.

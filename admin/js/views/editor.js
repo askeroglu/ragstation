@@ -403,6 +403,7 @@ export async function loadConfigDefaults() {
             modelDefaults: {
                 embeddingProvider: typeof data?.modelDefaults?.embeddingProvider === "string" ? data.modelDefaults.embeddingProvider : "",
                 embeddingModel: typeof data?.modelDefaults?.embeddingModel === "string" ? data.modelDefaults.embeddingModel : "",
+                rerankModel: typeof data?.modelDefaults?.rerankModel === "string" ? data.modelDefaults.rerankModel : "",
             },
         };
     } catch (_error) {
@@ -563,6 +564,15 @@ export function syncRerankOptions() {
     // The chosen model (set when the form is filled and on every change); "" = off.
     const current = select.dataset.value ?? select.value ?? "";
     while (select.options.length > 1) select.remove(1);
+    // Create mode: the empty choice inherits the server-wide default (the setting, New collections) when there is
+    // one, and the first option says so; without a default it stays "no reranker" as before. Edit mode always has
+    // a concrete value, so the empty choice keeps meaning off there.
+    const first = select.options[0];
+    if (first && first.value === "") {
+        const serverDefault = state.configDefaults?.modelDefaults?.rerankModel || "";
+        const createMode = !elements.editId?.value;
+        first.textContent = createMode && serverDefault ? `Server default (${serverDefault})` : "Off";
+    }
     for (const model of state.modelDiscovery.rerankModels) {
         const option = document.createElement("option");
         option.value = model.id;

@@ -55,6 +55,46 @@ describe("settings (src/settings.ts)", () => {
     assert.equal(logged.length, 2);
     assert.match(logged[0], /retrievalK is ignored/);
   });
+
+  it("the model defaults take catalog ids or empty, and saving rejects an unknown model", () => {
+    const current = effectiveSettings([]);
+    assert.deepEqual(validateSettingsChange(current, { defaultRerankModel: "Horizon-Labs/multilingual-reranker-small" }), [
+      { key: "defaultRerankModel", value: "Horizon-Labs/multilingual-reranker-small" },
+    ]);
+    assert.deepEqual(validateSettingsChange(current, { defaultEmbeddingModel: "onnx-community/embeddinggemma-2-ONNX" }), [
+      { key: "defaultEmbeddingModel", value: "onnx-community/embeddinggemma-2-ONNX" },
+    ]);
+    // Empty means: the built-in embedding default / no reranker.
+    assert.deepEqual(validateSettingsChange(current, { defaultRerankModel: "", defaultEmbeddingModel: "" }), [
+      { key: "defaultRerankModel", value: "" },
+      { key: "defaultEmbeddingModel", value: "" },
+    ]);
+    assert.throws(
+      () => validateSettingsChange(current, { defaultRerankModel: "not-a-model" }),
+      (error: any) => error.issues[0].key === "defaultRerankModel" && /unknown reranker model/.test(error.message),
+    );
+    assert.throws(
+      () => validateSettingsChange(current, { defaultEmbeddingModel: "not-a-model" }),
+      (error: any) => error.issues[0].key === "defaultEmbeddingModel" && /unknown embedding model/.test(error.message),
+    );
+    assert.throws(
+      () => validateSettingsChange(current, { defaultRerankModel: 5 }),
+      (error: any) => error.issues[0].key === "defaultRerankModel",
+    );
+  });
+
+  it("the model settings keep a stored value at startup even before the model catalog loads", async () => {
+    // effectiveSettings runs before createLocalModelService fills the catalog of added models; the schema checks
+    // the shape only (strictness is save-time), so a valid stored value is never dropped there.
+    const runtimeConfig = structuredClone(config);
+    await loadStoredSettings({
+      listServerSettings: async () => [
+        { key: "defaultRerankModel", value: "Horizon-Labs/multilingual-reranker-small", updatedAt: "t", updatedBy: "u" },
+      ],
+      saveServerSettings: async () => {},
+    }, runtimeConfig, () => {});
+    assert.equal(runtimeConfig.collectionDefaults.defaultRerankModel, "Horizon-Labs/multilingual-reranker-small");
+  });
 });
 
 describe("settings API (GET/PUT /v1/admin/settings)", () => {
@@ -308,6 +348,53 @@ describe("settings API (GET/PUT /v1/admin/settings)", () => {
     assert.equal((await put(admin, { neighbourPassages: "yes" })).status, 400);
     await put(admin, { neighbourPassages: null });
     assert.equal(runtimeConfig.collectionDefaults.neighbourPassages, true);
+  });
+
+  it("defaultRerankModel is empty (no reranker) by default, and a change reaches the create defaults at once", async () => {
+    assert.equal(SETTING_DEFAULTS.defaultRerankModel, "");
+    const definition = SETTING_DEFINITIONS.find((entry) => entry.key === "defaultRerankModel");
+    assert.deepEqual([definition?.group, definition?.type], ["collections", "choice"]);
+    await start();
+    const admin = await login("admin");
+    const read = await call("GET", "/v1/admin/settings", undefined, { cookie: admin });
+    const entry = setting(read.body, "defaultRerankModel");
+    assert.equal(entry.value, "");
+    // The options come from the server's live catalog, empty first; the panel keeps no list of its own.
+    assert.equal(entry.options[0], "");
+    assert.ok(entry.options.includes("Horizon-Labs/multilingual-reranker-small"));
+    assert.equal(entry.emptyOptionLabel, "No reranker");
+    assert.equal((await call("GET", "/v1/admin/config/defaults", undefined, { cookie: admin })).body.modelDefaults.rerankModel, "");
+
+    await put(admin, { defaultRerankModel: "Horizon-Labs/multilingual-reranker-small" });
+    assert.equal(runtimeConfig.collectionDefaults.defaultRerankModel, "Horizon-Labs/multilingual-reranker-small");
+    assert.equal(
+      (await call("GET", "/v1/admin/config/defaults", undefined, { cookie: admin })).body.modelDefaults.rerankModel,
+      "Horizon-Labs/multilingual-reranker-small",
+    );
+    assert.equal((await put(admin, { defaultRerankModel: "not-a-model" })).status, 400);
+    await put(admin, { defaultRerankModel: null });
+    assert.equal(runtimeConfig.collectionDefaults.defaultRerankModel, "");
+  });
+
+  it("defaultEmbeddingModel is empty (the built-in default) by default, and a change reaches the create defaults at once", async () => {
+    assert.equal(SETTING_DEFAULTS.defaultEmbeddingModel, "");
+    const definition = SETTING_DEFINITIONS.find((entry) => entry.key === "defaultEmbeddingModel");
+    assert.deepEqual([definition?.group, definition?.type], ["collections", "choice"]);
+    await start();
+    const admin = await login("admin");
+    const read = await call("GET", "/v1/admin/settings", undefined, { cookie: admin });
+    const entry = setting(read.body, "defaultEmbeddingModel");
+    assert.equal(entry.value, "");
+    assert.equal(entry.options[0], "");
+    assert.ok(entry.options.includes("onnx-community/embeddinggemma-2-ONNX"));
+    assert.equal((await call("GET", "/v1/admin/config/defaults", undefined, { cookie: admin })).body.modelDefaults.embeddingModel, "onnx-community/embeddinggemma-2-ONNX");
+
+    // The only catalog embedding model is the built-in one; the value round-trips and the create default follows it.
+    await put(admin, { defaultEmbeddingModel: "onnx-community/embeddinggemma-2-ONNX" });
+    assert.equal(runtimeConfig.collectionDefaults.defaultEmbeddingModel, "onnx-community/embeddinggemma-2-ONNX");
+    assert.equal((await put(admin, { defaultEmbeddingModel: "not-a-model" })).status, 400);
+    await put(admin, { defaultEmbeddingModel: null });
+    assert.equal(runtimeConfig.collectionDefaults.defaultEmbeddingModel, "");
   });
 
   it("checkForUpdates is on by default, in Housekeeping, and server-info.release follows it at once", async () => {

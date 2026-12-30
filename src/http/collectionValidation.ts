@@ -16,6 +16,8 @@ import {
 import { describeEmbeddingReadiness } from "../readiness.js";
 import { resolveEmbeddingTarget } from "../embeddings/services.js";
 import { normalizeEmbeddingServiceId } from "../collections/indexState.js";
+import { getBuiltinEmbeddingModelSpec } from "../embeddings/models.js";
+import { getBuiltinRerankModelSpec } from "../reranking/models.js";
 import { normalizeOcrLanguages, sameOcrLanguages } from "../ocr/settings.js";
 import { normalizeJsonMapping, sameJsonMapping, type JsonMapping } from "../ingestion/jsonMapping.js";
 import { recommendedActionFor, unique } from "../readiness.js";
@@ -220,7 +222,9 @@ export function buildCreateCollectionInput(
     description: input.description,
     embeddingServiceId: input.embeddingServiceId,
     systemPrompt: input.systemPrompt,
-    rerankModel: input.rerankModel,
+    // undefined = not chosen: the server-wide default applies (undefined again when there is none); null stays
+    // the explicit "no reranker" of the creation input.
+    rerankModel: input.rerankModel !== undefined ? input.rerankModel : effectiveDefaultRerankModel(runtimeConfig),
     rerankCandidates: input.rerankCandidates,
     rerankMinScore: input.rerankMinScore,
     hybridSearch: input.hybridSearch ?? runtimeConfig.collectionDefaults.hybridSearch,
@@ -238,7 +242,7 @@ export function buildCreateCollectionInput(
     retrievalK: input.retrievalK ?? runtimeConfig.collectionDefaults.retrievalK,
     retrievalDistanceThreshold:
       input.retrievalDistanceThreshold ?? runtimeConfig.collectionDefaults.retrievalDistanceThreshold,
-    ...defaultEmbeddingForCreate(input),
+    ...defaultEmbeddingForCreate(input, runtimeConfig),
   };
 }
 
@@ -246,14 +250,34 @@ export function buildCreateCollectionInput(
  * A new collection that names no provider uses the built-in model. With openai-compatible the model must be given
  * (it depends on the chosen embedding service).
  */
+/**
+ * The embedding model a new collection starts with when its creation input names none: the server-wide default
+ * (the setting, New collections) when it still names a model the server knows, else the built-in model. Only for
+ * the built-in provider: an openai-compatible collection gets its model from its service, never from this default.
+ */
+export function effectiveDefaultEmbeddingModel(runtimeConfig: ResolvedConfig): string {
+  const configured = runtimeConfig.collectionDefaults.defaultEmbeddingModel;
+  return configured && getBuiltinEmbeddingModelSpec(configured) ? configured : DEFAULT_BUILTIN_EMBEDDING_MODEL;
+}
+
+/** The reranker a new collection starts with when its creation input names none; undefined = no default. */
+export function effectiveDefaultRerankModel(runtimeConfig: ResolvedConfig): string | undefined {
+  const configured = runtimeConfig.collectionDefaults.defaultRerankModel;
+  return configured && getBuiltinRerankModelSpec(configured) ? configured : undefined;
+}
+
 function defaultEmbeddingForCreate(
   input: Partial<CreateCollectionInput>,
+  runtimeConfig: ResolvedConfig,
 ): { embeddingProvider: EmbeddingProvider; embeddingModel: string } {
   const provider = input.embeddingProvider ?? "builtin";
   if (input.embeddingModel) {
     return { embeddingProvider: provider, embeddingModel: input.embeddingModel };
   }
-  return { embeddingProvider: provider, embeddingModel: provider === "builtin" ? DEFAULT_BUILTIN_EMBEDDING_MODEL : "" };
+  return {
+    embeddingProvider: provider,
+    embeddingModel: provider === "builtin" ? effectiveDefaultEmbeddingModel(runtimeConfig) : "",
+  };
 }
 
 export function buildCreateValidationDraft(

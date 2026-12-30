@@ -49,7 +49,8 @@ function inputFor(setting, disabled) {
     if (setting.type === "choice") {
         const select = createEl("select", INPUT);
         (setting.options || []).forEach((option) => {
-            const item = createEl("option", "", option);
+            // The empty option carries a meaning of its own ("No reranker"), named by the server.
+            const item = createEl("option", "", option === "" ? (setting.emptyOptionLabel || option) : option);
             item.value = option;
             select.appendChild(item);
         });
