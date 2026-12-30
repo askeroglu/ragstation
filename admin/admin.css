@@ -443,7 +443,8 @@ body.has-unsaved-bar #inspectorScroll {
 }
 
 /* --- Borders and dividers --- */
-[data-theme="dark"] .border-slate-200 {
+[data-theme="dark"] .border-slate-200,
+[data-theme="dark"] .group:hover .group-hover\:border-slate-200 {
     border-color: #334155;
 }
 
