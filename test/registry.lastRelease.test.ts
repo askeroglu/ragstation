@@ -151,7 +151,7 @@ describe("a registry created by the last release", () => {
       await registry.replaceEvalQuestions({ tenantId: context.tenantId, collectionId: serverCollection.id, questions: [{ id: "q1", question: "Q?", expectFile: null, expectContains: null }] });
       assert.equal((await registry.listEvalQuestions(context, serverCollection.id)).length, 1);
       await registry.createEvalRun({
-        id: "r1", collectionId: serverCollection.id, tenantId: context.tenantId, status: "running", overrides: null,
+        id: "r1", collectionId: serverCollection.id, tenantId: context.tenantId, status: "running", overrides: null, settings: null,
         questions: [], progressDone: 0, progressTotal: 0, summary: null, results: null, error: null,
         startedAt: new Date().toISOString(), finishedAt: null,
       });

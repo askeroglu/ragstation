@@ -25,7 +25,7 @@ import { vectorStoreAdapterFor } from "../vectorStores/index.js";
 import { appVersion } from "../version.js";
 import { MCP_ENDPOINT_PATH, MCP_TOOL_NAMES } from "./toolNames.js";
 import {
-  MAX_LISTED_DOCUMENTS, MAX_READ_AROUND_CHUNKS, collectionSummary, documentsResultForModel, parsePassageId,
+  MAX_CURSOR_CHARS, MAX_LISTED_DOCUMENTS, MAX_READ_AROUND_CHUNKS, collectionSummary, documentsResultForModel, parsePassageId,
   quotedAdminText, readAroundForModel, readDocumentPartForModel, searchResultForModel, toolError,
   verifyContinuationPassage, type DocumentPartWindow,
 } from "./toolResults.js";
@@ -217,7 +217,7 @@ export function mcpToolInputSchemas(texts: { defaultK?: number; maxSearchFiles: 
 
 /**
  * What `ragstation_list_documents` takes: nothing needed — the first page is the answer then — and the paging and
- * narrowing of a longer list. `from` is the previous page's nextCursor verbatim: the name the page ended with, so
+ * narrowing of a longer list. `from` is the previous page's nextCursor verbatim: the place the page ended at, so
  * the next page is the names after it, whoever added or removed documents in between.
  */
 export function documentsToolInputSchema() {
@@ -225,9 +225,8 @@ export function documentsToolInputSchema() {
     folder: z.string().trim().min(1).max(1000).optional()
       .meta({ examples: ["reports/2026/", "reports"] })
       .describe("To list only the documents under one folder: its path, with or without the trailing slash — the same folders "
-        + MCP_TOOL_NAMES.search + "'s `files` walks, matched the same way, every document under it recursively. Left out, the whole collection is listed."),
-    // The longest name a folder collection can hold: a relative path of the file system, not one upload's 255 bytes.
-    from: z.string().max(4096).optional()
+        + MCP_TOOL_NAMES.search + "'s `files` walks, matched the same way (a backslash also counts as a slash here), every document under it recursively. Left out, the whole collection is listed."),
+    from: z.string().max(MAX_CURSOR_CHARS).optional()
       .describe("To continue a longer list: the nextCursor of the previous answer, exactly as it came back. Left out, the first page is returned."),
     limit: z.number().int().positive().max(MAX_LISTED_DOCUMENTS).optional()
       .describe(`How many documents one page carries at most, 1-${MAX_LISTED_DOCUMENTS}; ${MAX_LISTED_DOCUMENTS} when left out.`),
@@ -392,15 +391,16 @@ async function buildServer(deps: McpDependencies, runtimeConfig: ResolvedConfig,
       // The same out-of-search list as the admin route: a hidden file is listed (it is the collection's document),
       // but flagged, so the model is not sent searching for what no search can find.
       const hiddenNames = new Set(await registry.listHiddenDocuments(context, keyCollectionId));
-      writeAuditRow(call, { statusCode: 200 });
-      return jsonResult(documentsResultForModel({
+      const shown = documentsResultForModel({
         collectionId: keyCollectionId,
         files,
         hiddenNames,
         folder: args.folder,
         cursor: args.from,
         maxDocuments: args.limit,
-      }));
+      });
+      writeAuditRow(call, { statusCode: 200 });
+      return jsonResult(shown);
     } catch (error) {
       const failure = toolError(error, context, "document list");
       writeAuditRow(call, { statusCode: failure.statusCode, errorCode: failure.code, message: failure.auditMessage });

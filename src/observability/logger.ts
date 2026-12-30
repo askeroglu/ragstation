@@ -252,6 +252,14 @@ export function getHttpOperationTarget(req: Request): { operation: string; colle
       };
     }
 
+    const evalRunCancelMatch = /^\/v1\/admin\/collections\/([^/]+)\/evaluation\/runs\/[^/]+\/cancel$/.exec(req.path);
+    if (evalRunCancelMatch) {
+      return {
+        collectionId: decodeURIComponent(evalRunCancelMatch[1] ?? ""),
+        operation: "evaluation_run_cancel",
+      };
+    }
+
     const evalRunStartMatch = /^\/v1\/admin\/collections\/([^/]+)\/evaluation\/runs$/.exec(req.path);
     if (evalRunStartMatch) {
       return {

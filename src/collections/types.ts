@@ -854,6 +854,8 @@ export interface CollectionRegistry extends Partial<LocalModelStore> {
   listEvalRuns(context: Pick<RequestContext, "tenantId">, collectionId: string): Promise<import("../evaluation/types.js").EvalRun[]>;
   /** Deletes one evaluation run. */
   deleteEvalRun(input: { tenantId: string; collectionId: string; runId: string }): Promise<void>;
+  /** Cancels a running evaluation run: true when it was running and is now cancelled. The runner stops after the question in flight. */
+  cancelEvalRun(input: { tenantId: string; collectionId: string; runId: string }): Promise<boolean>;
   /** Marks every run left running interrupted (startup: the process that ran them is gone). */
   interruptRunningEvalRuns(): Promise<number>;
   /** File list of the collection's newest succeeded job (other than `excludeJobId`) that recorded one, null if none. */

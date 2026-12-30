@@ -867,7 +867,7 @@ describe("the MCP endpoint", () => {
       assert.equal(shown.omittedDocuments, 5);
       assert.match(shown.note, /^5 more documents after this page/);
       assert.equal(shown.documents[0].file, "doc-0000.md", "the first of the sorted names");
-      assert.equal(shown.nextCursor, "doc-0199.md", "the page ends with its last name, and the cursor continues there");
+      assert.equal(typeof shown.nextCursor, "string", "a longer list has a cursor");
 
       // The next page is the rest, nothing repeated or swallowed.
       const continued = await legacy("tools/call", { name: DOCUMENTS, arguments: { from: shown.nextCursor } }, bearer);
@@ -881,7 +881,13 @@ describe("the MCP endpoint", () => {
       const tools = await legacy("tools/list", {}, bearer);
       const listTool = tools.message.result.tools.find((tool: any) => tool.name === DOCUMENTS);
       assert.match(listTool.outputSchema.properties.nextCursor.description, /`from`/);
-      assert.ok(listTool.inputSchema.properties.from.maxLength >= 4096, "a nextCursor of a long server-folder path is accepted back");
+      for (const limit of [0, 201, 1.5]) {
+        const refused = await legacy("tools/call", { name: DOCUMENTS, arguments: { limit } }, bearer);
+        assert.match(refused.message.result.content[0].text, /Input validation error/, `limit ${limit}`);
+      }
+      const bad = await legacy("tools/call", { name: DOCUMENTS, arguments: { from: "doc-0199.md" } }, bearer);
+      assert.equal(bad.message.result.isError, true);
+      assert.match(bad.message.result.content[0].text, /^INVALID_REQUEST_BODY: `from` is not a nextCursor/);
     } finally {
       rmSync(uploadsDir, { recursive: true, force: true });
     }
@@ -928,7 +934,8 @@ describe("the MCP endpoint", () => {
       const paged = await legacy("tools/call", { name: DOCUMENTS, arguments: { folder: "reports", limit: 1 } }, bearer);
       const page = paged.message.result.structuredContent;
       assert.deepEqual(page.documents.map((entry: any) => entry.file), ["reports/2026/q1.md"], "folder without the trailing slash reads the same");
-      assert.equal(page.nextCursor, "reports/2026/q1.md");
+      const next = await legacy("tools/call", { name: DOCUMENTS, arguments: { folder: "reports", limit: 1, from: page.nextCursor } }, bearer);
+      assert.deepEqual(next.message.result.structuredContent.documents.map((entry: any) => entry.file), ["reports/2026/q2.md"]);
     } finally {
       rmSync(uploadsDir, { recursive: true, force: true });
     }

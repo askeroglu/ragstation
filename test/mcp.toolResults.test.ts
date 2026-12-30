@@ -10,7 +10,7 @@ import { BuiltinEmbeddings } from "../src/embeddings/builtin.js";
 import { DEFAULT_BUILTIN_EMBEDDING_MODEL } from "../src/embeddings/models.js";
 import { config, MAX_RETRIEVAL_K, type ResolvedConfig } from "../src/config.js";
 import { HttpError } from "../src/http/errors.js";
-import { MAX_FILE_NAME_CHARS, MAX_LISTED_DOCUMENTS, MAX_PASSAGE_ID_CHARS, MAX_PASSAGE_RANGE_CHUNKS, MAX_READ_AROUND_CHUNKS, chunkInPartWindow, collectionFilePrefixes, collectionSummary, documentFileName, documentsResultForModel, parsePassageId, passageIdFor, quotedAdminText, readAroundForModel, readDocumentPartForModel, searchResultForModel, toolError, verifyContinuationPassage, type DocumentPartWindow } from "../src/mcp/toolResults.js";
+import { MAX_CURSOR_CHARS, MAX_FILE_NAME_CHARS, MAX_LISTED_DOCUMENTS, MAX_PASSAGE_ID_CHARS, MAX_PASSAGE_RANGE_CHUNKS, MAX_READ_AROUND_CHUNKS, chunkInPartWindow, collectionFilePrefixes, collectionSummary, documentFileName, documentsResultForModel, parsePassageId, passageIdFor, quotedAdminText, readAroundForModel, readDocumentPartForModel, searchResultForModel, toolError, verifyContinuationPassage, type DocumentPartWindow } from "../src/mcp/toolResults.js";
 import { buildNeighbourContext, NEIGHBOUR_WINDOW_MAX, neighbourChunkIndexes } from "../src/neighbours.js";
 import { RagQueryError, retrieveSources, type RetrievalResult } from "../src/rag.js";
 import { fakeVectorStoreAdapter } from "./helpers/fakeVectorStore.js";
@@ -528,7 +528,7 @@ describe("documentsResultForModel", () => {
     assert.deepEqual(first.documents.map((entry) => entry.file), ["a.md", "b.md"], "sorted, the first two");
     assert.equal(first.fileCount, 4, "the total the list being paged holds");
     assert.equal(first.omittedDocuments, 2);
-    assert.equal(first.nextCursor, "b.md", "the page ends here");
+    assert.ok(first.nextCursor, "the page ends here");
     assert.match(first.note!, /nextCursor as `from`/, "the note says how to continue");
 
     const second = documentsResultForModel({ collectionId: "c", files, maxDocuments: 2, cursor: first.nextCursor });
@@ -540,7 +540,8 @@ describe("documentsResultForModel", () => {
 
   it("a cursor whose own file is gone still continues where it left off", () => {
     const files = ["a", "c", "d"].map((name) => doc(`${name}.md`));
-    const shown = documentsResultForModel({ collectionId: "c", files, maxDocuments: 2, cursor: "b.md" });
+    const before = documentsResultForModel({ collectionId: "c", files: ["a", "b", "c"].map((name) => doc(`${name}.md`)), maxDocuments: 2 });
+    const shown = documentsResultForModel({ collectionId: "c", files, maxDocuments: 2, cursor: before.nextCursor });
     assert.deepEqual(shown.documents.map((entry) => entry.file), ["c.md", "d.md"], "b.md deleted between calls: the keyset page is by sort order, not by position");
   });
 
@@ -553,6 +554,18 @@ describe("documentsResultForModel", () => {
       const second = documentsResultForModel({ collectionId: "c", files, maxDocuments: 1, cursor: first.nextCursor });
       assert.deepEqual([first, second].flatMap((page) => page.documents.map((entry) => entry.sizeBytes)).sort(), [0, 1]);
       assert.equal(second.nextCursor, undefined);
+    }
+  });
+
+  it("keeps a raw name out of the cursor, bounds it whatever the name is, and refuses what is no cursor", () => {
+    const long = `${"ç\"".repeat(2000)}\n`;
+    const files = [doc(`${long}1.md`), doc(`${long}2.md`)];
+    const first = documentsResultForModel({ collectionId: "c", files, maxDocuments: 1 });
+    assert.match(first.nextCursor!, /^[A-Za-z0-9_-]+$/);
+    assert.ok(first.nextCursor!.length <= MAX_CURSOR_CHARS);
+    assert.ok(!Buffer.from(first.nextCursor!, "base64url").toString("utf8").includes("\n"));
+    for (const cursor of ["b.md", "", Buffer.from("[1,2]").toString("base64url")]) {
+      assert.throws(() => documentsResultForModel({ collectionId: "c", files, cursor }), /not a nextCursor/);
     }
   });
 
@@ -575,7 +588,8 @@ describe("documentsResultForModel", () => {
     assert.deepEqual(slashes.documents.map((entry) => entry.file), ["reports/2026/q1.pdf", "reports/2026/q2.pdf"], "backslashes and a trailing slash read the same");
     const empty = documentsResultForModel({ collectionId: "c", files, folder: "archive/" });
     assert.equal(empty.note, "No documents under archive/.");
-    const pastEnd = documentsResultForModel({ collectionId: "c", files, cursor: "zzz" });
+    const later = documentsResultForModel({ collectionId: "c", files: [doc("zzz"), doc("zzzz")], maxDocuments: 1 });
+    const pastEnd = documentsResultForModel({ collectionId: "c", files, cursor: later.nextCursor });
     assert.equal(pastEnd.note, "No documents after this cursor.");
   });
 
