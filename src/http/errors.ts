@@ -69,6 +69,7 @@ export type ApiErrorCode =
   | "EVALUATION_RUN_REFUSED"
   | "EVALUATION_RUN_NOT_FOUND"
   | "EVALUATION_RUN_ACTIVE"
+  | "EVALUATION_RUN_NOT_ACTIVE"
   | "INTERNAL_ERROR";
 
 export type ApiErrorResponse = {
