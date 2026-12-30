@@ -45,6 +45,25 @@ export async function copyToClipboard(text) {
     }
 }
 
+/**
+ * A small inline "Copy" button that copies the given text (the full id, not the shortened one on screen).
+ * The feedback is a toast, like the copy buttons of the code samples: what was copied on success, and how to
+ * do it by hand when the browser refuses. Used wherever an id is shown shortened — hovering the id gives the
+ * title, but copying is what one actually does with an id.
+ */
+export function createCopyButton(text, what, attrs = {}) {
+    const button = createButton(
+        "Copy",
+        attrs.className || "text-[11px] font-medium text-indigo-600 hover:text-indigo-800",
+        async () => {
+            if (await copyToClipboard(text)) showToast(`${what} copied.`, "success");
+            else showToast("Could not copy: select the text and copy it by hand.", "error");
+        },
+        { title: attrs.title || `Copy the ${what}` },
+    );
+    return button;
+}
+
 export function isRecord(value) {
     return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
@@ -54,6 +73,29 @@ export function formatDateTime(value) {
     const date = new Date(value);
     if (Number.isNaN(date.getTime())) return String(value);
     return date.toLocaleString();
+}
+
+/**
+ * How long ago an ISO timestamp is, in words, for the places that read it at a glance: "just now", "5 min ago",
+ * "3 hr ago", "4 days ago". A timestamp in the future reads "just now" (clock skew of a second server is not
+ * the reader's problem); anything older than 30 days is the date itself, because at that distance the day is
+ * what one wants to know. The full timestamp belongs on the element's title — formatDateTime — so the absolute
+ * answer stays a hover away.
+ */
+export function formatRelativeTime(value) {
+    if (!value) return "-";
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return String(value);
+    const diffMs = Date.now() - date.getTime();
+    if (diffMs < 45 * 1000) return "just now";
+    const minutes = Math.floor(diffMs / 60000);
+    if (minutes < 1) return "1 min ago";
+    if (minutes < 60) return `${minutes} min ago`;
+    const hours = Math.floor(minutes / 60);
+    if (hours < 24) return `${hours} hr ago`;
+    const days = Math.floor(hours / 24);
+    if (days < 30) return `${days} ${days === 1 ? "day" : "days"} ago`;
+    return date.toLocaleDateString();
 }
 
 /** The time of day (HH:MM:SS, local) of an ISO timestamp; "-" when there is none. */
