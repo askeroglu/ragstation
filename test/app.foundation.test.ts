@@ -284,9 +284,11 @@ describe("app foundation", () => {
       assert.match(response.headers.get("content-type") ?? "", /^application\/yaml/);
       const body = await response.text();
       assert.match(body, /^openapi: /);
-      // The answer is the very file the route-coverage test keeps in step with the registered routes.
+      // The answer is the very file the route-coverage test keeps in step with the registered routes, byte for
+      // byte: a checkout with core.autocrlf holds it with CRLF endings and serves those, so both sides are read
+      // as they are on this machine instead of one being normalised to LF.
       const onDisk = await fs.readFile(path.join(original, "docs", "openapi.yaml"), "utf8");
-      assert.equal(body, onDisk.replace(/\r\n/g, "\n"));
+      assert.equal(body, onDisk);
     } finally {
       process.chdir(original);
     }
