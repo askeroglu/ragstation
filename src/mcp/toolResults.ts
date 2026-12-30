@@ -3,7 +3,8 @@ import type { Document } from "@langchain/core/documents";
 import type { RagCollection } from "../collections/types.js";
 import { MAX_RETRIEVAL_K, type ResolvedConfig } from "../config.js";
 import { collectionFolder, type CollectionFile } from "../documents/collectionFiles.js";
-import { auditErrorMessage, buildErrorReply } from "../http/errors.js";
+import { expandFolder } from "../documents/searchFiles.js";
+import { auditErrorMessage, buildErrorReply, HttpError } from "../http/errors.js";
 import { MCP_TOOL_NAMES } from "./toolNames.js";
 import type { RequestContext } from "../http/requestContext.js";
 import { joinOverlapping, NEIGHBOUR_WINDOW_MAX } from "../neighbours.js";
@@ -101,16 +102,20 @@ export type McpDocument = {
   modifiedAt: string;
   /** What RAGStation knows about the file's OCR need, from the job that read it; null when it does not know. */
   ocrNeed: CollectionFile["ocrNeed"];
+  /** False when an administrator took the document out of search: no search finds it, however it is named. */
+  includeInSearch: boolean;
 };
 
 export type McpDocumentsResult = {
   collectionId: string;
-  /** How many documents the collection holds (only the files the indexer reads), beyond the bound. */
+  /** How many documents the whole list holds, every page of it (only the files the indexer reads, matching the folder filter when one was given). */
   fileCount: number;
-  /** Sorted by file name, at most MAX_LISTED_DOCUMENTS. */
+  /** Sorted by file name, one page of at most the call's limit. */
   documents: McpDocument[];
-  /** Only when documents were left out to keep the result small (MAX_LISTED_DOCUMENTS). */
+  /** Only when documents were left out after this page: how many, and nextCursor continues the list there. */
   omittedDocuments?: number;
+  /** Where the next page starts (opaque, see listCursor), only when there is one; pass it back as `from`. */
+  nextCursor?: string;
   /** A factual sentence when documents were left out or the collection holds none. */
   note?: string;
 };
@@ -125,34 +130,92 @@ export function documentFileName(name: string): string {
   return oneLine.length > MAX_FILE_NAME_CHARS ? `${oneLine.slice(0, MAX_FILE_NAME_CHARS - 1).trimEnd()}…` : oneLine;
 }
 
+/** A place in the sorted list: the name the model reads, and a hash that tells apart names that read the same. */
+type ListPlace = { file: string; key: string };
+
+/** How long a `from` may be. A cursor the server issues is shorter: its name is bounded (MAX_FILE_NAME_CHARS). */
+export const MAX_CURSOR_CHARS = 1_500;
+
+/**
+ * A page's `nextCursor`: its last place in the list, as base64url. It carries the folded, bounded name only, so no
+ * raw file name reaches the model through it and every one fits in `from`.
+ */
+function listCursor(place: ListPlace): string {
+  return Buffer.from(JSON.stringify([place.file, place.key])).toString("base64url");
+}
+
+/** The place a `from` names; a value that is no cursor of this list is refused. */
+function parseListCursor(cursor: string): ListPlace {
+  try {
+    const [file, key] = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8")) as unknown[];
+    if (typeof file === "string" && typeof key === "string" && /^[0-9a-f]{16}$/.test(key)) return { file, key };
+  } catch {
+    // Not JSON: refused below.
+  }
+  throw new HttpError(400, "INVALID_REQUEST_BODY", "`from` is not a nextCursor of the document list.");
+}
+
 /**
  * The documents of a collection for a model: the files the indexer reads (the handler filters `supported` out of
- * the folder listing), sorted by name, bounded to MAX_LISTED_DOCUMENTS with the total counted, as the search
- * result bounds its text. The names stay relative to the collection's folder, as the search's `file` does: never
- * an absolute path.
+ * the folder listing), sorted by name, one page at a time. The names stay relative to the collection's folder, as
+ * the search's `file` does: never an absolute path.
+ *
+ * The page is a keyset one: `cursor` is what the previous page gave as `nextCursor`, the place of its last document
+ * (listCursor), and the next page is the documents sorting strictly after it — so a document added or
+ * removed between calls neither repeats nor swallows a page, and a cursor whose own file is gone still continues
+ * where it left off. The order is the one of the names as the model reads them, and a hash of the server's own name
+ * settles the names that read the same (the one-line form strips or cuts what tells them apart), so no two documents share
+ * a place in it.
+ * `folder` narrows the list before it is paged and is matched as the search's `files` matches a folder
+ * (`expandFolder`: word for word first, else regardless of letter case and Turkish letters), with or without the
+ * trailing slash; unlike `files`, a `\` counts as `/` here, and the root (`/`) is the whole list.
+ * A document an administrator took out of search stays on the list with `includeInSearch: false`, so the model can
+ * say why a file it was asked about answers nothing, instead of listing a file the search can never find as if it
+ * were searchable.
  */
 export function documentsResultForModel(input: {
   collectionId: string;
   files: readonly CollectionFile[];
+  /** The names an administrator took out of search, as the registry keeps them (the raw, unsanitized names). */
+  hiddenNames?: ReadonlySet<string>;
+  folder?: string;
+  cursor?: string;
   maxDocuments?: number;
 }): McpDocumentsResult {
-  const all = input.files
+  const trimmed = input.folder?.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  const folder = trimmed ? `${trimmed}/` : undefined;
+  const inFolder = folder === undefined ? undefined : new Set(expandFolder(input.files.map((file) => file.name), folder));
+  // The order of the list: the name the model reads, then the hash of the server's own name.
+  const compare = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+  const listed = input.files
+    .filter((file) => inFolder === undefined || inFolder.has(file.name))
     .map((file) => ({
+      rawName: file.name,
       file: documentFileName(file.name),
+      key: passageHash(file.name),
       sizeBytes: file.sizeBytes,
       modifiedAt: file.modifiedAt,
       ocrNeed: file.ocrNeed,
     }))
-    .sort((left, right) => (left.file < right.file ? -1 : left.file > right.file ? 1 : 0));
-  const budget = input.maxDocuments ?? MAX_LISTED_DOCUMENTS;
-  const documents = all.slice(0, budget);
-  const omitted = all.length - documents.length;
-  const shown: McpDocumentsResult = { collectionId: input.collectionId, fileCount: all.length, documents };
+    .sort((left, right) => compare(left.file, right.file) || compare(left.key, right.key));
+  const after = input.cursor === undefined ? undefined : parseListCursor(input.cursor);
+  const remaining = after === undefined
+    ? listed
+    : listed.filter((entry) => (compare(entry.file, after.file) || compare(entry.key, after.key)) > 0);
+  const page = remaining.slice(0, input.maxDocuments ?? MAX_LISTED_DOCUMENTS);
+  const omitted = remaining.length - page.length;
+  const documents: McpDocument[] = page.map(({ rawName, key: _key, ...rest }) => ({ ...rest, includeInSearch: !input.hiddenNames?.has(rawName) }));
+  const shown: McpDocumentsResult = { collectionId: input.collectionId, fileCount: listed.length, documents };
   if (omitted > 0) {
     shown.omittedDocuments = omitted;
-    shown.note = `${omitted} more document${omitted === 1 ? " was" : "s were"} left out to keep the result small; the list is sorted by file name.`;
+    shown.nextCursor = listCursor(page[page.length - 1]!);
+    shown.note = `${omitted} more document${omitted === 1 ? "" : "s"} after this page; call again with the nextCursor as \`from\` to continue, or narrow the list with \`folder\`.`;
   }
-  if (all.length === 0) shown.note = "The collection holds no documents yet.";
+  if (listed.length === 0) {
+    shown.note = folder !== undefined ? `No documents under ${folder}.` : "The collection holds no documents yet.";
+  } else if (page.length === 0) {
+    shown.note = "No documents after this cursor.";
+  }
   return shown;
 }
 
@@ -581,6 +644,8 @@ type ToolSubject = "collection list" | "document list" | "search" | "passage rea
  */
 const TOOL_ERROR_TEXT_BY_TOOL: Partial<Record<ToolSubject, Record<string, string>>> = {
   "document list": {
+    // The one argument the schema cannot check: `from`.
+    INVALID_REQUEST_BODY: "`from` is not a nextCursor of this list. Pass one exactly as an answer gave it, or leave it out to start at the first page.",
     COLLECTION_NOT_FOUND: "This access key cannot list that collection's documents, or it does not exist.",
     // A collection that reads a server folder: the machine has no root to read it from, or the folder is gone, is
     // not a folder, or leads out of the root. Each of those is the server's own state, not a failure of the tool,

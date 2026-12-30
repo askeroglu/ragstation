@@ -28,24 +28,22 @@ export function isHit(passage: { sourcePath: string; content: string }, question
 }
 
 /**
- * Measures one question's passages into the per-question result. The passages are what the search returned, so
- * those beyond the distance threshold are not among them: `nearestLeftOutDistance` is the closest one it left
- * out, and keeps the best distance known when nothing (or nothing closer) came back.
+ * Measures one question into the per-question result, from two searches. `measured` is deep and has no distance
+ * threshold: it gives the ordering (firstHitRank, never re-sorted, so two runs compare like with like whatever
+ * their k), the best distance and hitWithinThreshold, applied here so that it varies with the threshold. `live`
+ * is what a search with the run's settings answers: hitVisible and correctlyRejected are read from it.
  */
 export function measureQuestion(
   question: EvalQuestion,
-  passages: Array<{ sourcePath: string; content: string; distance: number }>,
+  measured: Array<{ sourcePath: string; content: string; distance: number }>,
+  live: Array<{ sourcePath: string; content: string; distance: number }>,
   distanceThreshold: number,
   searchMs: number,
-  nearestLeftOutDistance?: number,
 ): EvalQuestionResult {
-  const flags = passages.map((p) => ({ sourcePath: p.sourcePath, distance: p.distance, hit: isHit(p, question) }));
+  const flags = measured.map((p) => ({ sourcePath: p.sourcePath, distance: p.distance, hit: isHit(p, question) }));
   const firstHit = flags.find((p) => p.hit);
   const firstHitRank = firstHit ? flags.indexOf(firstHit) + 1 : null;
-  const distances = passages.map((p) => p.distance);
-  if (nearestLeftOutDistance !== undefined) distances.push(nearestLeftOutDistance);
-  const bestDistance = distances.length > 0 ? Math.min(...distances) : null;
-  const hitWithin = flags.some((p) => p.hit && p.distance <= distanceThreshold);
+  const bestDistance = flags.length > 0 ? Math.min(...flags.map((p) => p.distance)) : null;
   return {
     id: question.id,
     question: question.question,
@@ -53,10 +51,30 @@ export function measureQuestion(
     expectContains: question.expectContains,
     firstHitRank,
     bestDistance,
-    hitWithinThreshold: hitWithin,
-    correctlyRejected: question.expectFile === null ? passages.every((p) => p.distance > distanceThreshold) : null,
-    passages: flags.map(({ sourcePath, distance, hit }) => ({ sourcePath, distance, hit })),
+    hitWithinThreshold: flags.some((p) => p.hit && p.distance <= distanceThreshold),
+    hitVisible: live.some((p) => isHit(p, question)),
+    correctlyRejected: question.expectFile === null ? live.length === 0 : null,
+    passages: flags,
     searchMs,
+    error: null,
+  };
+}
+
+/** A question whose search itself failed: not measured, not a miss — excluded from the hit-rate shares. */
+export function erroredQuestionResult(question: EvalQuestion, error: string): EvalQuestionResult {
+  return {
+    id: question.id,
+    question: question.question,
+    expectFile: question.expectFile,
+    expectContains: question.expectContains,
+    firstHitRank: null,
+    bestDistance: null,
+    hitWithinThreshold: false,
+    hitVisible: false,
+    correctlyRejected: null,
+    passages: [],
+    searchMs: 0,
+    error,
   };
 }
 
@@ -64,10 +82,14 @@ const mean = (xs: number[]): number | null => (xs.length === 0 ? null : xs.reduc
 const share = (flags: boolean[]): number | null =>
   flags.length === 0 ? null : flags.filter(Boolean).length / flags.length;
 
-/** The summary line over all per-question results of a run. */
+/**
+ * The summary line over all per-question results of a run. A question whose search failed is excluded from
+ * every share: an error is not a miss, and counting it as one would measure the outage instead of the retrieval.
+ */
 export function summarizeResults(results: EvalQuestionResult[]): EvalSummary {
-  const answerable = results.filter((r) => r.expectFile !== null);
-  const noAnswer = results.filter((r) => r.expectFile === null);
+  const measured = results.filter((r) => r.error === null);
+  const answerable = measured.filter((r) => r.expectFile !== null);
+  const noAnswer = measured.filter((r) => r.expectFile === null);
   const ranks = answerable.map((r) => r.firstHitRank);
   return {
     questionCount: results.length,
@@ -76,8 +98,10 @@ export function summarizeResults(results: EvalQuestionResult[]): EvalSummary {
     hitAt5: share(ranks.map((r) => r !== null && r <= 5)),
     mrr: mean(ranks.map((r) => (r === null ? 0 : 1 / r))),
     hitWithinThreshold: share(answerable.map((r) => r.hitWithinThreshold)),
+    hitVisible: share(answerable.map((r) => r.hitVisible)),
     noAnswerCount: noAnswer.length,
     correctlyRejected: share(noAnswer.map((r) => r.correctlyRejected === true)),
-    meanSearchMs: mean(results.map((r) => r.searchMs)) ?? 0,
+    errorCount: results.length - measured.length,
+    meanSearchMs: mean(measured.map((r) => r.searchMs)) ?? 0,
   };
 }

@@ -487,7 +487,9 @@ paths:
         passage a search can issue is refused like an unknown one, and the index is not read for it),
         `ragstation_list_collections` (the key's collection: what it holds and whether it
         can be searched) and `ragstation_list_documents` (the collection's documents before searching: file
-        names, sizes, last-modified dates and OCR need, sorted, at most 200 with the total counted). A
+        names, sizes, last-modified dates, OCR need and whether an administrator took one out of search,
+        sorted; a longer list comes in pages of at most 200 — the answer's nextCursor passed back as `from`
+        continues it, `folder` narrows it to one folder). A
         collection access key is required: no admin session, no header-only request. One message per request: a
         JSON-RPC batch is refused (400, -32600). Every request counts against the key's
         rate limit; every tool call writes one audit row (details.transport `mcp`,
@@ -1585,8 +1587,12 @@ paths:
       operationId: replaceEvaluationQuestions
       summary: Replace the collection's evaluation questions as one set (evaluateCollection, action token)
       description: >-
-        The whole set at once (positions are the array order, ids are generated). A run keeps its own snapshot of
-        the questions it searched, so replacing the set never rewrites a past or running run.
+        The whole set at once (positions are the array order). A question that carries the id a previous GET
+        returned keeps it — editing the set does not break the per-question comparison of runs; a question
+        without one is new and gets a generated id. A run keeps its own snapshot of the questions it searched, so
+        replacing the set never rewrites a past or running run. The answer's warnings say which expectFile names
+        match no document, match several (a bare name in two folders), or cannot be found while the document
+        is out of search or unsupported — they never block the write.
       security:
         - AdminSessionCookie: []
       parameters:
@@ -1631,10 +1637,17 @@ paths:
         one question set answer which settings suit the collection best. What a run never changes: the embedding —
         queries must use the model the active index was built with. Runs of one server execute one after another.
         A collection has at most one unfinished run, and at most 50 runs are kept (starting one more drops the
-        oldest finished one). A run fails when the collection is re-indexed while it goes, when a search fails or
-        times out, and when the reranker, keyword search or MMR it asks for could not run.
+        oldest finished one). A run fails when the collection is re-indexed while it goes, when the reranker,
+        keyword search or MMR it asks for could not run, and when three questions in a row (or all of them)
+        cannot be searched. A reranker that is busy or times out on a question only errors that question.
         409 EVALUATION_RUN_REFUSED when the collection has no questions (details.reason no_questions), was never
         indexed (never_indexed) or has an unfinished run (run_active).
+        How a run measures: each question is searched twice. The measured search has no distance threshold (the
+        run's rerankMinScore still applies) and goes at least 10 deep (with a reranker, as deep as its candidate pool): hit@1/hit@5/MRR and
+        hitWithinThreshold come from it. The live search is the one /retrieve makes with the run's settings:
+        hitVisible and correctlyRejected come from it. A question whose search fails is recorded with its error
+        and excluded from the shares (an error is not a miss). A running run can be cancelled
+        (POST .../runs/{runId}/cancel).
       security:
         - AdminSessionCookie: []
       parameters:
@@ -1698,7 +1711,8 @@ paths:
       summary: One evaluation run, with its per-question results when finished
       description: >-
         Poll this while the run is running: progress.done/progress.total, then status done with the summary and
-        the per-question results, failed with the error, or interrupted (the process stopped mid-run).
+        the per-question results, failed with the error, cancelled (stopped on request — no results, the progress
+        says where it stopped), or interrupted (the process stopped mid-run).
       security:
         - AdminSessionCookie: []
       parameters:
@@ -1729,7 +1743,7 @@ paths:
       tags: [Admin Evaluation]
       operationId: deleteEvaluationRun
       summary: Delete a finished evaluation run (evaluateCollection, action token)
-      description: A running run cannot be deleted (409 EVALUATION_RUN_ACTIVE); it finishes on its own.
+      description: A running run cannot be deleted (409 EVALUATION_RUN_ACTIVE); cancel it first.
       security:
         - AdminSessionCookie: []
       parameters:
@@ -1744,6 +1758,45 @@ paths:
       responses:
         "204":
           description: Deleted
+        "401":
+          $ref: "#/components/responses/ApiError"
+        "403":
+          $ref: "#/components/responses/ApiError"
+        "404":
+          $ref: "#/components/responses/ApiError"
+        "409":
+          $ref: "#/components/responses/ApiError"
+  /v1/admin/collections/{collectionId}/evaluation/runs/{runId}/cancel:
+    post:
+      tags: [Admin Evaluation]
+      operationId: cancelEvaluationRun
+      summary: Cancel a running evaluation run (evaluateCollection, action token)
+      description: >-
+        The runner stops after the question in flight; what was measured until then is not written — a cancelled
+        run has no results, its progress says where it stopped. Not idempotent on purpose: a run that is not
+        running answers 409 EVALUATION_RUN_NOT_ACTIVE, so a client never mistakes a finished run's numbers for a
+        stopped one's.
+      security:
+        - AdminSessionCookie: []
+      parameters:
+        - $ref: "#/components/parameters/XRequestId"
+        - $ref: "#/components/parameters/XAdminActionToken"
+        - $ref: "#/components/parameters/CollectionId"
+        - name: runId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The run, status cancelled
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EvaluationRunResponse"
         "401":
           $ref: "#/components/responses/ApiError"
         "403":
@@ -3536,6 +3589,7 @@ components:
             - EVALUATION_RUN_REFUSED
             - EVALUATION_RUN_NOT_FOUND
             - EVALUATION_RUN_ACTIVE
+            - EVALUATION_RUN_NOT_ACTIVE
             - INTERNAL_ERROR
         message:
           type: string
@@ -6796,6 +6850,11 @@ components:
             required: [question, expectFile, expectContains]
             additionalProperties: false
             properties:
+              id:
+                type: string
+                minLength: 1
+                maxLength: 200
+                description: "The question's id, as a previous GET returned it: kept, so editing one question does not break the per-question comparison of runs. Absent: a new id is generated. Every id must be unique in the set."
               question:
                 type: string
                 minLength: 1
@@ -6816,6 +6875,22 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/EvaluationQuestion"
+        warnings:
+          type: array
+          description: "PUT only: what the questions' expectFile names resolve to among the collection's documents. Warnings never block the write — the documents change independently of the questions — but a name that matches nothing counts as a silent miss in every run."
+          items:
+            type: object
+            required: [questionIndex, expectFile, reason]
+            properties:
+              questionIndex:
+                type: integer
+                description: Position of the question in the set.
+              expectFile:
+                type: string
+              reason:
+                type: string
+                enum: [no_matching_document, ambiguous_match, document_out_of_search, document_not_supported]
+                description: "no_matching_document: nothing of that name (a typo counts as a miss in every run). ambiguous_match: a bare name matching searchable documents in more than one folder measures whichever ranks first. document_out_of_search: the document is taken out of search and cannot hit while hidden. document_not_supported: the indexer never reads this file type, so it can never hit."
     EvaluationOverrides:
       type: object
       additionalProperties: false
@@ -6851,6 +6926,29 @@ components:
         retrievalDistanceThreshold:
           type: number
           minimum: 0
+    EvaluationSettings:
+      type: object
+      description: The effective search settings of a run — every key set, nulls meaning the default or the feature off.
+      required: [hybridSearch, keywordWeight, rerankModel, rerankCandidates, rerankMinScore, mmr, mmrLambda, retrievalK, retrievalDistanceThreshold]
+      properties:
+        hybridSearch:
+          type: boolean
+        keywordWeight:
+          type: [number, "null"]
+        rerankModel:
+          type: [string, "null"]
+        rerankCandidates:
+          type: [integer, "null"]
+        rerankMinScore:
+          type: [number, "null"]
+        mmr:
+          type: boolean
+        mmrLambda:
+          type: [number, "null"]
+        retrievalK:
+          type: integer
+        retrievalDistanceThreshold:
+          type: number
     EvaluationRunStartRequest:
       type: object
       additionalProperties: false
@@ -6859,34 +6957,41 @@ components:
           $ref: "#/components/schemas/EvaluationOverrides"
     EvaluationSummary:
       type: object
-      required: [questionCount, answerableCount, hitAt1, hitAt5, mrr, hitWithinThreshold, noAnswerCount, correctlyRejected, meanSearchMs]
+      required: [questionCount, answerableCount, hitAt1, hitAt5, mrr, hitWithinThreshold, hitVisible, noAnswerCount, correctlyRejected, errorCount, meanSearchMs]
       properties:
         questionCount:
           type: integer
         answerableCount:
           type: integer
+          description: The answerable questions measured (errored ones excluded) — the shares' denominator; with noAnswerCount and errorCount it adds up to questionCount.
         hitAt1:
           type: [number, "null"]
-          description: Share of answerable questions whose first hit is rank 1.
+          description: Share of answerable questions whose first hit is rank 1 of the measured ordering.
         hitAt5:
           type: [number, "null"]
-          description: Share of answerable questions whose first hit is within the first 5 (with a k under 5, within the first k).
+          description: Share of answerable questions whose first hit is within the first 5 of the measured ordering. The measured search goes at least 10 deep (with a reranker, its candidate pool, at least 5), so this is hit@5 whatever the run's k.
         mrr:
           type: [number, "null"]
-          description: Mean reciprocal rank over the answerable questions, within the k passages searched for.
+          description: Mean reciprocal rank over the answerable questions, within the measured depth.
         hitWithinThreshold:
           type: [number, "null"]
-          description: Share of answerable questions with a hit inside the distance threshold (what a real query would pass on). The search already leaves out what lies beyond it, so this is the share with any hit.
+          description: Share of answerable questions whose hit lies inside the run's distance threshold. The measured search is unfiltered and the threshold is applied to its passages, so this varies with the threshold (the threshold-calibration signal).
+        hitVisible:
+          type: [number, "null"]
+          description: "Share of answerable questions whose answer the live search (the one /retrieve makes with the run's settings) returned. hit@1/hit@5 say how well the pipeline ranks, this says whether its user would have seen the answer."
         noAnswerCount:
           type: integer
         correctlyRejected:
           type: [number, "null"]
           description: Share of no-answer questions correctly rejected (everything stayed beyond the threshold).
+        errorCount:
+          type: integer
+          description: How many questions could not be searched at all (the embedding service down, the store unreachable); they are excluded from every share — an error is not a miss.
         meanSearchMs:
           type: number
     EvaluationQuestionResult:
       type: object
-      required: [id, question, expectFile, expectContains, firstHitRank, bestDistance, hitWithinThreshold, correctlyRejected, passages, searchMs]
+      required: [id, question, expectFile, expectContains, firstHitRank, bestDistance, hitWithinThreshold, hitVisible, correctlyRejected, passages, searchMs, error]
       properties:
         id:
           type: string
@@ -6898,12 +7003,16 @@ components:
           type: [string, "null"]
         firstHitRank:
           type: [integer, "null"]
-          description: 1-based rank of the first hit among the passages; null when none hit.
+          description: 1-based rank of the first hit in the measured search's ordering (no threshold); null when none hit.
         bestDistance:
           type: [number, "null"]
-          description: The smallest distance the search saw, hit or not, also when the threshold left that passage out; null when it found nothing.
+          description: The smallest distance among the measured search's passages, hit or not; null when it found nothing.
         hitWithinThreshold:
           type: boolean
+          description: A hit lay within the run's distance threshold.
+        hitVisible:
+          type: boolean
+          description: The live search with the run's settings returned a hit.
         correctlyRejected:
           type: [boolean, "null"]
         passages:
@@ -6920,9 +7029,12 @@ components:
                 type: boolean
         searchMs:
           type: number
+        error:
+          type: [string, "null"]
+          description: Why this question could not be searched; null when it was measured. Errored questions are excluded from the summary's shares and counted in errorCount.
     EvaluationRun:
       type: object
-      required: [id, collectionId, status, overrides, progress, summary, error, startedAt, finishedAt]
+      required: [id, collectionId, status, overrides, settings, progress, summary, error, startedAt, finishedAt]
       properties:
         id:
           type: string
@@ -6930,11 +7042,16 @@ components:
           type: string
         status:
           type: string
-          enum: [running, done, failed, interrupted]
+          enum: [running, done, failed, interrupted, cancelled]
         overrides:
           description: Null when the run searched with the collection's own settings.
           oneOf:
             - $ref: "#/components/schemas/EvaluationOverrides"
+            - type: "null"
+        settings:
+          description: The effective search settings the run searched with — the collection's own at the moment it started, with the overrides over them. Two runs are compared by this, since the collection may have been edited since. Null on runs written before this was recorded.
+          oneOf:
+            - $ref: "#/components/schemas/EvaluationSettings"
             - type: "null"
         progress:
           type: object
