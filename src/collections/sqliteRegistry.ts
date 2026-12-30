@@ -295,7 +295,6 @@ type SqliteDatabase = Database.Database;
 export type SqliteRegistry = CollectionRegistry & AdminUserStore & ServerSettingsStore & LocalModelStore;
 
 
-/** The stored JSON of a run row read back into its typed shape (absent/invalid JSON degrades to nulls). */
 /**
  * A run written before the measurement changed (unreleased builds of main) searched at its own k, inside its
  * threshold: what hit within the threshold was what a live search showed, and no question could error on its own.
@@ -308,6 +307,7 @@ function evalResultsFromRow(stored: EvalQuestionResult[] | null): EvalQuestionRe
   return stored && stored.map((result) => ({ ...result, hitVisible: result.hitVisible ?? result.hitWithinThreshold, error: result.error ?? null }));
 }
 
+/** The stored JSON of a run row read back into its typed shape (absent/invalid JSON degrades to nulls). */
 function evalRunFromRow(row: Record<string, unknown>): EvalRun {
   const parse = <T>(key: string): T | null => {
     const raw = row[key];
