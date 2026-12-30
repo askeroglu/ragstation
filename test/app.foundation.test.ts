@@ -42,6 +42,7 @@ function createHealthyRegistryStub(): CollectionRegistry {
     getEvalRun: async () => null,
     listEvalRuns: async () => [],
     deleteEvalRun: async () => {},
+cancelEvalRun: async () => false,
     interruptRunningEvalRuns: async () => 0,
     unhideDocument: async () => {},
     listFolderCollections: () => [],

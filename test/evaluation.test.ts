@@ -12,6 +12,7 @@ import { createAdminAuthService } from "../src/http/adminAuth.js";
 import type { RequestContext } from "../src/http/requestContext.js";
 import type { IndexJobRunner } from "../src/indexing/jobRunner.js";
 import { VectorStoreUnreachableError } from "../src/vectorStores/types.js";
+import { makeTestRuntimeConfig, writeCollectionFiles } from "./helpers/collections.js";
 import { openTestAdminAuth } from "./helpers/testAdminAuth.js";
 import { loginAs, mutate, seedAdminUsers } from "./helpers/authSession.js";
 import { waitFor } from "./helpers/waitFor.js";
@@ -69,7 +70,7 @@ describe("evaluation questions and runs in the registry", () => {
       collectionId: collection.id,
       tenantId: tenantA.tenantId,
       status: "running" as const,
-      overrides: { retrievalK: 8 },
+      overrides: { retrievalK: 8 }, settings: null,
       questions: [{ id: "q1", question: "Q?", expectFile: "a.md", expectContains: null }],
       progressDone: 0,
       progressTotal: 1,
@@ -88,12 +89,12 @@ describe("evaluation questions and runs in the registry", () => {
 
     const summary = {
       questionCount: 1, answerableCount: 1, hitAt1: 1, hitAt5: 1, mrr: 1,
-      hitWithinThreshold: 1, noAnswerCount: 0, correctlyRejected: null, meanSearchMs: 12,
+      hitWithinThreshold: 1, hitVisible: 1, noAnswerCount: 0, correctlyRejected: null, errorCount: 0, meanSearchMs: 12,
     };
     const results = [{
       id: "q1", question: "Q?", expectFile: "a.md", expectContains: null,
-      firstHitRank: 1, bestDistance: 0.2, hitWithinThreshold: true, correctlyRejected: null,
-      passages: [{ sourcePath: "a.md", distance: 0.2, hit: true }], searchMs: 12,
+      firstHitRank: 1, bestDistance: 0.2, hitWithinThreshold: true, hitVisible: true, correctlyRejected: null,
+      passages: [{ sourcePath: "a.md", distance: 0.2, hit: true }], searchMs: 12, error: null,
     }];
     await registry.finishEvalRun({ id: "run-1", status: "done", summary, results });
     const finished = await registry.getEvalRun(tenantA, collection.id, "run-1");
@@ -124,7 +125,7 @@ describe("how many runs are kept", () => {
     const collection = await registry.createCollection(tenantA, builtinCollection("Docs"));
     for (let i = 0; i < MAX_EVAL_RUNS_KEPT + 3; i += 1) {
       await registry.createEvalRun({
-        id: `run-${i}`, collectionId: collection.id, tenantId: tenantA.tenantId, status: "done", overrides: null,
+        id: `run-${i}`, collectionId: collection.id, tenantId: tenantA.tenantId, status: "done", overrides: null, settings: null,
         questions: [], progressDone: 0, progressTotal: 0, summary: null, results: null, error: null,
         startedAt: new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString(), finishedAt: null,
       });
@@ -154,16 +155,20 @@ describe("the evaluation API", () => {
     registry?.close?.();
     registry = undefined;
     retrieveCalls = [];
+    for (const cleanup of cleanups) await cleanup();
+    cleanups = [];
   });
 
   /** The runs started since the last start(), so a test can wait for them to end. */
   let runsEnded: Promise<void>[] = [];
 
-  async function start(options: { adminAuth?: boolean } = {}) {
+  let cleanups: Array<() => Promise<void>> = [];
+
+  async function start(options: { adminAuth?: boolean; runtimeConfig?: ResolvedConfig } = {}) {
     runsEnded = [];
     registry = createSqliteCollectionRegistry({ dbPath: ":memory:" });
     if (options.adminAuth) await seedAdminUsers(registry, USERS);
-    const runtimeConfig: ResolvedConfig = { ...config, chat: { ...config.chat } };
+    const runtimeConfig: ResolvedConfig = options.runtimeConfig ?? { ...config, chat: { ...config.chat } };
     const adminAuth = options.adminAuth ? createAdminAuthService({ users: registry }) : openTestAdminAuth();
     // Runs execute in line: the test awaits them by polling the run row.
     const enqueue = (work: () => Promise<void>) => {
@@ -187,7 +192,7 @@ describe("the evaluation API", () => {
     });
     await new Promise<void>((resolve) => { server = app.listen(0, () => resolve()); });
     baseUrl = `http://127.0.0.1:${(server!.address() as AddressInfo).port}`;
-    return { registry };
+    return { registry, onCleanup: (cleanup: () => Promise<void>) => cleanups.push(cleanup) };
   }
 
   async function call(method: string, path: string, options: { body?: unknown; headers?: Record<string, string> } = {}) {
@@ -405,13 +410,19 @@ describe("the evaluation API", () => {
     assert.match(run?.error ?? "", /re-indexed/);
   });
 
-  it("an internal error's text never reaches the client", async () => {
+  it("an internal error's text never reaches the client — not in the run's, not in a question's error", async () => {
     const { reg, collection, runId } = await runWhile(async () => {
       throw new Error("SQLITE_ERROR at C:/srv/data/registry.sqlite");
     });
     const run = await reg.getEvalRun(tenantA, collection.id, runId);
-    assert.equal(run?.status, "failed");
-    assert.doesNotMatch(run?.error ?? "", /SQLITE|registry/);
+    // One failing question no longer fails the run: the error is recorded on the question, sanitised the same way.
+    assert.equal(run?.status, "done");
+    const errored = run?.results?.find((result) => result.error !== null);
+    assert.ok(errored, "the failed question carries an error");
+    assert.match(errored!.error!, /internal error/);
+    assert.doesNotMatch(errored!.error!, /SQLITE|registry/);
+    assert.equal(run?.summary?.errorCount, 1);
+    assert.equal(run?.summary?.answerableCount, 0, "the errored question is out of the shares; the other was a no-answer one");
   });
 
   for (const [step, answer] of [
@@ -437,13 +448,38 @@ describe("the evaluation API", () => {
     });
   }
 
-  it("a run says when the vector store cannot be reached", async () => {
-    const { reg, collection, runId } = await runWhile(async () => {
-      throw new VectorStoreUnreachableError("connect ECONNREFUSED 10.0.0.5:8000");
+  it("a run whose questions all fail says why — when the vector store cannot be reached, without its address", async () => {
+    const { registry: reg } = await start();
+    const collection = await seedReadyCollection(reg);
+    await call("PUT", `/v1/admin/collections/${collection.id}/evaluation/questions`, {
+      body: { questions: QUESTIONS },
+      headers: tenantHeaders,
     });
-    const run = await reg.getEvalRun(tenantA, collection.id, runId);
+    retrieveAnswer = () => { throw new VectorStoreUnreachableError("connect ECONNREFUSED 10.0.0.5:8000"); };
+    const started = await call("POST", `/v1/admin/collections/${collection.id}/evaluation/runs`, { headers: tenantHeaders });
+    await Promise.all(runsEnded);
+    const run = await reg.getEvalRun(tenantA, collection.id, started.body.run.id);
+    assert.equal(run?.status, "failed");
     assert.match(run?.error ?? "", /vector store cannot be reached/);
-    assert.doesNotMatch(run?.error ?? "", /10\.0\.0\.5/);
+    assert.doesNotMatch(run?.error ?? "", /10\.0\.0\.5/, "the address is internal detail");
+    assert.match(run?.error ?? "", /in a row|No question/, "the failure is the questions', aggregated");
+  });
+
+  it("questions failing in a row stop the run early instead of burning the queue", async () => {
+    const { registry: reg } = await start();
+    const collection = await seedReadyCollection(reg);
+    // Ten questions, every search failing: after the third in a row the run stops — seven are never searched.
+    await call("PUT", `/v1/admin/collections/${collection.id}/evaluation/questions`, {
+      body: { questions: Array.from({ length: 10 }, (_, i) => ({ question: `q${i}?`, expectFile: "a.md", expectContains: null })) },
+      headers: tenantHeaders,
+    });
+    retrieveAnswer = () => { throw new VectorStoreUnreachableError("connect ECONNREFUSED 10.0.0.5:8000"); };
+    const started = await call("POST", `/v1/admin/collections/${collection.id}/evaluation/runs`, { headers: tenantHeaders });
+    await Promise.all(runsEnded);
+    const run = await reg.getEvalRun(tenantA, collection.id, started.body.run.id);
+    assert.equal(run?.status, "failed");
+    assert.equal(retrieveCalls.length, 3, "three consecutive errors are evidence enough");
+    assert.match(run?.error ?? "", /3 questions in a row/);
   });
 
   it("runs list newest first; a finished run deletes, a running one does not; unknown ids 404", async () => {
@@ -497,12 +533,26 @@ describe("the evaluation API", () => {
     }, "evaluation run finishes", 30_000, 100);
     assert.equal(retrieveCalls.length, 1);
     const options = retrieveCalls[0].options as {
-      k?: number; mmr?: { lambda?: number }; rerank?: unknown; collectionName?: string;
+      k?: number; mmr?: { lambda?: number }; rerank?: unknown; collectionName?: string; retrievalDistanceThreshold?: number;
     };
-    assert.equal(options.k, 9, "the override k reaches retrieveSources");
+    // k and the threshold do NOT reach the search: the measurement searches deep (at least EVAL_MEASURE_DEPTH)
+    // and unfiltered, and applies both analytically — that is what makes hitWithinThreshold and hitVisible honest.
+    assert.equal(options.k, 10, "measured at the evaluation depth, not the override's 9");
+    assert.equal(options.retrievalDistanceThreshold, Number.MAX_SAFE_INTEGER, "unfiltered: the threshold is applied in the measurement");
     assert.equal(options.mmr?.lambda, 0.8);
     assert.equal(options.rerank, undefined, "rerankModel null in overrides = no rerank object even when the collection had none");
     assert.equal(options.collectionName, "phys_docs", "searches the active physical collection");
+
+    // The run records what it searched with: the collection's own settings with the overrides over them, so two
+    // runs can be compared without guessing what the collection looked like back then.
+    const runRow = await reg.getEvalRun(tenantA, collection.id, started.body.run.id);
+    assert.equal(runRow?.settings?.retrievalK, 9, "the override is in the snapshot");
+    assert.equal(runRow?.settings?.mmrLambda, 0.8);
+    assert.equal(runRow?.settings?.rerankModel, null);
+    assert.equal(runRow?.settings?.retrievalDistanceThreshold, 1, "the collection's own, not overridden");
+    assert.equal(runRow?.settings?.hybridSearch, false, "the collection's own default");
+    const listed = await call("GET", `/v1/admin/collections/${collection.id}/evaluation/runs/${started.body.run.id}`, { headers: tenantHeaders });
+    assert.equal(listed.body.run.settings.retrievalK, 9, "the API answers the snapshot");
 
     // Invalid overrides are a 400 before anything starts.
     const bad = await call("POST", `/v1/admin/collections/${collection.id}/evaluation/runs`, {
@@ -511,6 +561,168 @@ describe("the evaluation API", () => {
       headers: tenantHeaders,
     });
     assert.equal(bad.status, 400);
+  });
+
+  it("question ids the client sends are kept, so a question can be followed across edits and runs", async () => {
+    const { registry: reg } = await start();
+    const collection = await seedReadyCollection(reg);
+    const url = `/v1/admin/collections/${collection.id}/evaluation/questions`;
+
+    const put = await call("PUT", url, {
+      body: {
+        questions: [
+          { id: "agreement-end", question: "When does the agreement end?", expectFile: "agreement.md", expectContains: null },
+          { question: "A new question without id?", expectFile: "agreement.md", expectContains: null },
+        ],
+      },
+      headers: tenantHeaders,
+    });
+    assert.equal(put.status, 200);
+    assert.equal(put.body.questions[0].id, "agreement-end", "the client-given id is kept");
+    assert.ok(put.body.questions[1].id, "the one without gets a generated id");
+
+    // An edit of the text keeps the id: it is the same question, and the runs of it stay comparable.
+    const edit = await call("PUT", url, {
+      body: { questions: [{ id: "agreement-end", question: "When does the agreement end, exactly?", expectFile: "agreement.md", expectContains: null }] },
+      headers: tenantHeaders,
+    });
+    assert.equal(edit.body.questions[0].id, "agreement-end");
+    const listed = await call("GET", url, { headers: tenantHeaders });
+    assert.equal(listed.body.questions[0].id, "agreement-end");
+
+    // Duplicate ids are refused — two questions sharing one would compare into each other across runs.
+    const dupe = await call("PUT", url, {
+      body: {
+        questions: [
+          { id: "same", question: "one?", expectFile: null, expectContains: null },
+          { id: "same", question: "two?", expectFile: null, expectContains: null },
+        ],
+      },
+      headers: tenantHeaders,
+    });
+    assert.equal(dupe.status, 400);
+    assert.match((dupe.body as { message?: string }).message ?? "", /same id/);
+    assert.equal(JSON.stringify(dupe.body).includes("one?"), false, "positions, not question texts");
+  });
+
+  it("PUT answers warnings for expectFile names that match nothing, match twice, or cannot be found", async () => {
+    const made = await makeTestRuntimeConfig();
+    const { registry: reg, onCleanup } = await start({ runtimeConfig: made.runtimeConfig });
+    onCleanup(made.cleanup);
+    const collection = await seedReadyCollection(reg);
+    await writeCollectionFiles(made.runtimeConfig, collection.id, {
+      "agreement.md": "text",
+      "hidden.md": "text",
+      "data.xyz": "text",
+    });
+    // Ambiguity needs the same bare name in two subfolders — writeCollectionFiles is flat.
+    const fs = await import("node:fs/promises");
+    const pathMod = await import("node:path");
+    const { collectionFolder } = await import("../src/documents/collectionFiles.js");
+    const folder = collectionFolder(made.runtimeConfig, collection.id);
+    for (const sub of ["2025", "2026"]) {
+      await fs.mkdir(pathMod.join(folder, sub), { recursive: true });
+      await fs.writeFile(pathMod.join(folder, sub, "report.pdf"), "x");
+    }
+    await reg.hideDocument({ tenantId: tenantA.tenantId, collectionId: collection.id, fileName: "hidden.md", hiddenBy: "admin" });
+
+    const put = await call("PUT", `/v1/admin/collections/${collection.id}/evaluation/questions`, {
+      body: {
+        questions: [
+          { question: "hits fine?", expectFile: "agreement.md", expectContains: null },
+          { question: "typo?", expectFile: "agreemnet.md", expectContains: null },
+          { question: "bare name?", expectFile: "report.pdf", expectContains: null },
+          { question: "full path?", expectFile: "2025/report.pdf", expectContains: null },
+          { question: "hidden?", expectFile: "hidden.md", expectContains: null },
+          { question: "unsupported?", expectFile: "data.xyz", expectContains: null },
+          { question: "no answer?", expectFile: null, expectContains: null },
+        ],
+      },
+      headers: tenantHeaders,
+    });
+    assert.equal(put.status, 200);
+    const warnings = put.body.warnings as Array<{ questionIndex: number; expectFile: string; reason: string }>;
+    const byIndex = new Map(warnings.map((w) => [w.questionIndex, w.reason]));
+    assert.equal(byIndex.size, 4, "exactly the four broken ones warn");
+    assert.equal(byIndex.get(1), "no_matching_document", "the typo");
+    assert.equal(byIndex.get(2), "ambiguous_match", "the bare name in two subfolders");
+    assert.equal(byIndex.get(4), "document_out_of_search", "the hidden one");
+    assert.equal(byIndex.get(5), "document_not_supported", "the one the indexer skips");
+    assert.equal(byIndex.has(0), false, "a clean match warns nothing");
+    assert.equal(byIndex.has(3), false, "the full path is not ambiguous");
+    assert.equal(byIndex.has(6), false, "a no-answer question has no file to check");
+    // The write itself succeeded: warnings never block.
+    assert.equal(put.body.questions.length, 7);
+  });
+
+  it("a running run cancels: it stops after the question in flight and keeps no results", async () => {
+    const { registry: reg } = await start();
+    const collection = await seedReadyCollection(reg);
+    await call("PUT", `/v1/admin/collections/${collection.id}/evaluation/questions`, {
+      body: { questions: QUESTIONS },
+      headers: tenantHeaders,
+    });
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    retrieveAnswer = () => gate.then(() => ({ sources: [] })) as never;
+
+    const runsUrl = `/v1/admin/collections/${collection.id}/evaluation/runs`;
+    const started = await call("POST", runsUrl, { headers: tenantHeaders });
+    assert.equal(started.status, 201);
+    const runId = started.body.run.id;
+    await waitFor(async () => retrieveCalls.length === 1, "the first question is in flight", 10_000, 20);
+
+    const cancelled = await call("POST", `${runsUrl}/${runId}/cancel`, { headers: tenantHeaders });
+    assert.equal(cancelled.status, 200);
+    assert.equal(cancelled.body.run.status, "cancelled");
+
+    // The gate opens; the question in flight ends, but nothing more is searched and nothing is written over the cancel.
+    release();
+    await Promise.all(runsEnded);
+    const run = await reg.getEvalRun(tenantA, collection.id, runId);
+    assert.equal(run?.status, "cancelled", "finishEvalRun cannot overwrite a cancel");
+    assert.equal(run?.results, null, "a cancelled run keeps no half-results");
+    assert.equal(retrieveCalls.length, 1, "the second question was never searched");
+
+    // What is not running cannot be cancelled; what is cancelled can be deleted.
+    const again = await call("POST", `${runsUrl}/${runId}/cancel`, { headers: tenantHeaders });
+    assert.equal(again.status, 409);
+    assert.equal(again.body.code, "EVALUATION_RUN_NOT_ACTIVE");
+    const missing = await call("POST", `${runsUrl}/run-nope/cancel`, { headers: tenantHeaders });
+    assert.equal(missing.status, 404);
+    const deleted = await call("DELETE", `${runsUrl}/${runId}`, { headers: tenantHeaders });
+    assert.equal(deleted.status, 204, "a cancelled run deletes like a finished one");
+  });
+
+  it("hitVisible in the API: a hit beyond k or the threshold is measured but not visible", async () => {
+    const { registry: reg } = await start();
+    const collection = await seedReadyCollection(reg);
+    await call("PUT", `/v1/admin/collections/${collection.id}/evaluation/questions`, {
+      body: { questions: [QUESTIONS[0]] },
+      headers: tenantHeaders,
+    });
+    // The hit is rank 2 within the threshold; the run overrides k to 1, so a live search would not show it.
+    retrieveAnswer = () => ({
+      sources: [
+        { content: "noise", sourcePath: "other.md", distanceScore: 0.4 },
+        { content: "The agreement ends on 31 December 2026.", sourcePath: "agreement.md", distanceScore: 0.5 },
+      ],
+    });
+    const started = await call("POST", `/v1/admin/collections/${collection.id}/evaluation/runs`, {
+      body: { overrides: { retrievalK: 1 } },
+      headers: tenantHeaders,
+    });
+    await waitFor(async () => {
+      const poll = await call("GET", `/v1/admin/collections/${collection.id}/evaluation/runs/${started.body.run.id}`, { headers: tenantHeaders });
+      return poll.body.run.status === "done";
+    }, "evaluation run finishes", 30_000, 100);
+    const poll = await call("GET", `/v1/admin/collections/${collection.id}/evaluation/runs/${started.body.run.id}`, { headers: tenantHeaders });
+    const result = poll.body.run.results[0];
+    assert.equal(result.firstHitRank, 2, "the ranking measure is depth-honest");
+    assert.equal(result.hitWithinThreshold, true, "close enough — not what hides it");
+    assert.equal(result.hitVisible, false, "but k=1 truncates it: a live user never sees it");
+    assert.equal(poll.body.run.summary.hitVisible, 0);
+    assert.equal(poll.body.run.summary.hitAt5, 1, "hit@5 measures the ordering, not the truncation");
   });
 
   it("roles and action tokens: a viewer reads but never writes; an operator writes with a token", async () => {

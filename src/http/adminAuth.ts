@@ -161,6 +161,7 @@ const ADMIN_ROUTE_PATTERNS: Array<{
   { method: "POST", pattern: /^\/v1\/admin\/collections\/[^/]+\/evaluation\/runs\/?$/, capability: "evaluateCollection", actionTokenRequired: true },
   { method: "GET", pattern: /^\/v1\/admin\/collections\/[^/]+\/evaluation\/runs\/?$/, capability: "read", actionTokenRequired: false },
   { method: "GET", pattern: /^\/v1\/admin\/collections\/[^/]+\/evaluation\/runs\/[^/]+\/?$/, capability: "read", actionTokenRequired: false },
+  { method: "POST", pattern: /^\/v1\/admin\/collections\/[^/]+\/evaluation\/runs\/[^/]+\/cancel\/?$/, capability: "evaluateCollection", actionTokenRequired: true },
   { method: "DELETE", pattern: /^\/v1\/admin\/collections\/[^/]+\/evaluation\/runs\/[^/]+\/?$/, capability: "evaluateCollection", actionTokenRequired: true },
   { method: "GET", pattern: /^\/v1\/admin\/embedding-services\/?$/, capability: "read", actionTokenRequired: false },
   // A connection test only reads GET /models (like validate): no action token, but admins only.

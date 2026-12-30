@@ -2,9 +2,11 @@ import type { NextFunction, Request, RequestHandler, Response, Router } from "ex
 import { z } from "zod";
 import type { CollectionRegistry, RagCollection } from "../collections/types.js";
 import type { ResolvedConfig } from "../config.js";
+import { matchesExpectedFile } from "../evaluation/measure.js";
 import { validateEvalOverrides } from "../evaluation/overrides.js";
 import { EvalRunRefusedError, startEvalRun, type EvalRunnerDeps } from "../evaluation/runner.js";
 import type { EvalQuestion, EvalRun } from "../evaluation/types.js";
+import { listCollectionFiles, resolveCollectionSource } from "../documents/collectionFiles.js";
 import { hasAdminCapability, type AdminRole } from "./adminAuth.js";
 import { HttpError } from "./errors.js";
 import type { RequestContext } from "./requestContext.js";
@@ -24,8 +26,15 @@ export const MAX_EVAL_QUESTION_LENGTH = 1000;
 export const MAX_EVAL_PHRASE_LENGTH = 500;
 /** A file name, or a folder-relative path of a folder collection. */
 export const MAX_EVAL_FILE_LENGTH = 1000;
+/** A client-given question id: kept stable so the same question can be followed across runs. */
+export const MAX_EVAL_QUESTION_ID_LENGTH = 200;
 
 const questionInputSchema = z.strictObject({
+  /**
+   * The question's id, as a previous GET returned it: kept, so editing one question of the set does not break
+   * the per-question comparison of runs. Absent: a new id is generated (the question is new).
+   */
+  id: z.string().trim().min(1).max(MAX_EVAL_QUESTION_ID_LENGTH).optional(),
   question: z.string().trim().min(1).max(MAX_EVAL_QUESTION_LENGTH),
   /** The document the answer is expected in (as GET .../files names it); null: a no-answer question. */
   expectFile: z.string().trim().min(1).max(MAX_EVAL_FILE_LENGTH).nullable(),
@@ -66,6 +75,7 @@ function serializeRun(run: EvalRun, { results = false }: { results?: boolean } =
     collectionId: run.collectionId,
     status: run.status,
     overrides: run.overrides,
+    settings: run.settings,
     progress: { done: run.progressDone, total: run.progressTotal },
     summary: run.summary,
     ...(results && run.results ? { results: run.results } : {}),
@@ -73,6 +83,51 @@ function serializeRun(run: EvalRun, { results = false }: { results?: boolean } =
     startedAt: run.startedAt,
     finishedAt: run.finishedAt,
   };
+}
+
+/**
+ * What the questions' expectFile names resolve to among the collection's documents, as warnings — never errors:
+ * the documents change independently of the questions (a file can be uploaded after the set is written, or hidden
+ * for a while), so a mismatch must not block the write. But a typo in expectFile otherwise counts as a silent
+ * miss in every run, and a bare name that matches files in two subfolders measures whichever of them the search
+ * happens to rank first — both are told here. Best-effort: a folder that cannot be listed gives no warnings
+ * rather than failing the write.
+ */
+export type EvalQuestionWarning = {
+  /** Position of the question in the set (question texts are personal data; positions are not). */
+  questionIndex: number;
+  expectFile: string;
+  reason: "no_matching_document" | "ambiguous_match" | "document_out_of_search" | "document_not_supported";
+};
+
+async function expectFileWarnings(
+  deps: EvaluationRouteDeps,
+  context: RequestContext,
+  collection: RagCollection,
+  questions: EvalQuestion[],
+): Promise<EvalQuestionWarning[]> {
+  try {
+    const source = await resolveCollectionSource(deps.runtimeConfig, collection);
+    const files = await listCollectionFiles(source.folder);
+    const hidden = new Set(await deps.registry.listHiddenDocuments(context, collection.id));
+    const warnings: EvalQuestionWarning[] = [];
+    for (const [index, question] of questions.entries()) {
+      if (question.expectFile === null) continue;
+      const matches = files.filter((file) => matchesExpectedFile(file.name, question.expectFile!));
+      if (matches.length === 0) {
+        warnings.push({ questionIndex: index, expectFile: question.expectFile, reason: "no_matching_document" });
+      } else if (matches.length > 1) {
+        warnings.push({ questionIndex: index, expectFile: question.expectFile, reason: "ambiguous_match" });
+      } else if (hidden.has(matches[0].name)) {
+        warnings.push({ questionIndex: index, expectFile: question.expectFile, reason: "document_out_of_search" });
+      } else if (matches[0].supported === false) {
+        warnings.push({ questionIndex: index, expectFile: question.expectFile, reason: "document_not_supported" });
+      }
+    }
+    return warnings;
+  } catch {
+    return [];
+  }
 }
 
 export function registerEvaluationRoutes(
@@ -126,10 +181,24 @@ export function registerEvaluationRoutes(
             `A question without an expected file cannot expect a passage (questions[${index}]): expectContains must be null for a no-answer question.`);
         }
       }
-      // The questions the set is replaced with: their order is the array order, ids are new (a run snapshot keeps
-      // its own copy, so a replaced set never reaches into a past or running run).
+      // A client-given id must be unique in the set: it is how a question is followed across runs, so two
+      // questions sharing one would compare into each other. The message names positions, never question texts
+      // (the audit row keeps it).
+      const seenIds = new Map<string, number>();
+      for (const [index, question] of input.questions.entries()) {
+        if (question.id === undefined) continue;
+        const first = seenIds.get(question.id);
+        if (first !== undefined) {
+          throw new HttpError(400, "INVALID_REQUEST_BODY",
+            `Questions ${first} and ${index} carry the same id; every id must be unique in the set.`);
+        }
+        seenIds.set(question.id, index);
+      }
+      // The questions the set is replaced with: their order is the array order. Ids the client sent are kept
+      // (that is the point of sending them: a run snapshot keeps the id, so the same question can be followed
+      // across runs); a question without one is new and gets a generated id.
       const questions: EvalQuestion[] = input.questions.map((question, index) => ({
-        id: `${collection.id}-${Date.now().toString(36)}-${index}`,
+        id: question.id ?? `${collection.id}-${Date.now().toString(36)}-${index}`,
         question: question.question,
         expectFile: question.expectFile,
         expectContains: question.expectContains,
@@ -137,7 +206,10 @@ export function registerEvaluationRoutes(
       await deps.registry.replaceEvalQuestions({ tenantId: context(res).tenantId, collectionId: collection.id, questions });
       res.locals.auditDetails = { evaluationQuestionCount: questions.length };
       res.setHeader("Cache-Control", "no-store");
-      res.json({ questions: questions.map(serializeQuestion) });
+      res.json({
+        questions: questions.map(serializeQuestion),
+        warnings: await expectFileWarnings(deps, context(res), collection, questions),
+      });
     } catch (error) {
       next(error);
     }
@@ -190,13 +262,34 @@ export function registerEvaluationRoutes(
     }
   });
 
+  router.post("/collections/:collectionId/evaluation/runs/:runId/cancel", ...writeMiddleware, async (req, res, next) => {
+    try {
+      const collection = await requireCollection(res, req.params.collectionId as string);
+      const run = await deps.registry.getEvalRun(context(res), collection.id, req.params.runId as string);
+      if (!run) throw new HttpError(404, "EVALUATION_RUN_NOT_FOUND", `Evaluation run not found: ${req.params.runId}`);
+      // Not idempotent on purpose: cancelling what is already finished answers 409, so a client never mistakes
+      // a finished run's numbers for a stopped one's. The runner stops after the question in flight; what was
+      // measured stays unwritten — a cancelled run has no results, its progress says where it was stopped.
+      const cancelled = await deps.registry.cancelEvalRun({ tenantId: context(res).tenantId, collectionId: collection.id, runId: run.id });
+      if (!cancelled) {
+        throw new HttpError(409, "EVALUATION_RUN_NOT_ACTIVE", `The evaluation run is ${run.status}, not running; only a running run can be cancelled.`);
+      }
+      res.locals.auditDetails = { evaluationRunId: run.id };
+      res.setHeader("Cache-Control", "no-store");
+      const updated = await deps.registry.getEvalRun(context(res), collection.id, run.id);
+      res.json({ run: serializeRun(updated ?? { ...run, status: "cancelled" as const }) });
+    } catch (error) {
+      next(error);
+    }
+  });
+
   router.delete("/collections/:collectionId/evaluation/runs/:runId", ...writeMiddleware, async (req, res, next) => {
     try {
       const collection = await requireCollection(res, req.params.collectionId as string);
       const run = await deps.registry.getEvalRun(context(res), collection.id, req.params.runId as string);
       if (!run) throw new HttpError(404, "EVALUATION_RUN_NOT_FOUND", `Evaluation run not found: ${req.params.runId}`);
       if (run.status === "running") {
-        throw new HttpError(409, "EVALUATION_RUN_ACTIVE", "A running evaluation cannot be deleted; it finishes on its own.");
+        throw new HttpError(409, "EVALUATION_RUN_ACTIVE", "A running evaluation cannot be deleted; cancel it first (POST .../runs/:runId/cancel).");
       }
       await deps.registry.deleteEvalRun({ tenantId: context(res).tenantId, collectionId: collection.id, runId: run.id });
       res.locals.auditDetails = { evaluationRunId: run.id };

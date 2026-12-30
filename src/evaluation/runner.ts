@@ -8,9 +8,9 @@ import type { RequestContext } from "../http/requestContext.js";
 import type { KeywordIndex } from "../keywordIndex/store.js";
 import { RagQueryError, retrieveSources, vectorStoreErrorToRagQueryError, type RetrievalResult } from "../rag.js";
 import type { VectorStoreAdapter } from "../vectorStores/types.js";
-import { measureQuestion, summarizeResults } from "./measure.js";
+import { erroredQuestionResult, measureQuestion, summarizeResults } from "./measure.js";
 import { effectiveSearchSettings } from "./overrides.js";
-import type { EvalOverrides, EvalQuestionResult, EvalRun } from "./types.js";
+import { EVAL_CONSECUTIVE_ERROR_LIMIT, EVAL_MEASURE_DEPTH, type EvalOverrides, type EvalQuestionResult, type EvalRun } from "./types.js";
 
 /**
  * The evaluation runner: executes one run at a time in the background (the questions' searches share the
@@ -77,6 +77,9 @@ export async function startEvalRun(
     collectionId: collection.id,
     status: "running",
     overrides: input.overrides,
+    // The settings the run searches with, snapshotted now: the collection may be edited while the run waits in
+    // the queue, and two runs are compared by what they searched with — not by what the collection looks like today.
+    settings: effectiveSearchSettings(collection, input.overrides ?? {}),
     questions,
     progressDone: 0,
     progressTotal: questions.length,
@@ -152,52 +155,85 @@ async function executeEvalRun(
       target: activeEmbeddingTarget(indexed),
     });
     const settings = effectiveSearchSettings(collection, input.overrides ?? {});
+    // The measurement searches deeper than the settings show and without the distance threshold: hit@1/hit@5/MRR
+    // are properties of the ordering (so two runs compare like with like, whatever their k), and the threshold is
+    // applied analytically in measureQuestion — measured inside the search, hitWithinThreshold could only restate
+    // "something came back", and a correct rejection would be "nothing came back". Everything else — the hybrid
+    // weight, the reranker, MMR — goes in exactly as the settings say, so the pipeline measured is the deployed one.
+    const measureK = Math.max(EVAL_MEASURE_DEPTH, settings.retrievalK);
     const results: EvalQuestionResult[] = [];
+    let consecutiveErrors = 0;
     for (const question of run.questions) {
       if (!(await stillWanted())) return;
       if ((await readCollection())?.activePhysicalCollection !== indexed.activePhysicalCollection) {
         throw new EvalRunFailure("The collection was re-indexed while the run was going. Start the run again.");
       }
       const startedAt = Date.now();
-      const search = await (deps.retrieve ?? retrieveSources)(question.question, {
-        collectionId: collection.id,
-        collectionName: indexed.activePhysicalCollection,
-        k: settings.retrievalK,
-        runtimeConfig: deps.runtimeConfig,
-        embeddingProvider: embedding.provider,
-        embeddingModel: embedding.model,
-        embeddingTarget: embedding,
-        retrievalDistanceThreshold: settings.retrievalDistanceThreshold,
-        ...(settings.mmr ? { mmr: { lambda: settings.mmrLambda ?? undefined } } : {}),
-        ...(settings.rerankModel
-          ? { rerank: { model: settings.rerankModel, candidates: settings.rerankCandidates ?? undefined, minScore: settings.rerankMinScore ?? undefined } }
-          : {}),
-        ...(settings.hybridSearch ? { hybrid: { weight: settings.keywordWeight ?? null } } : {}),
-        keywordIndex: deps.keywordIndex,
-        vectorStoreAdapter: deps.vectorStoreAdapter,
-        context,
-        collectionVerified: true,
-      });
-      assertRequestedStepsRan(search);
-      const passages = search.sources.flatMap((source) =>
-        source.sourcePath === undefined || source.distanceScore === undefined
-          ? []
-          : [{ sourcePath: source.sourcePath, content: source.content, distance: source.distanceScore }],
-      );
-      const elapsed = (search as { timings?: { totalMs?: number } }).timings?.totalMs ?? Date.now() - startedAt;
-      results.push(measureQuestion(question, passages, settings.retrievalDistanceThreshold, Math.round(elapsed), search.nearestLeftOutDistance));
+      try {
+        const search = await (deps.retrieve ?? retrieveSources)(question.question, {
+          collectionId: collection.id,
+          collectionName: indexed.activePhysicalCollection,
+          k: measureK,
+          runtimeConfig: deps.runtimeConfig,
+          embeddingProvider: embedding.provider,
+          embeddingModel: embedding.model,
+          embeddingTarget: embedding,
+          retrievalDistanceThreshold: Number.MAX_SAFE_INTEGER,
+          ...(settings.mmr ? { mmr: { lambda: settings.mmrLambda ?? undefined } } : {}),
+          ...(settings.rerankModel
+            ? { rerank: { model: settings.rerankModel, candidates: settings.rerankCandidates ?? undefined, minScore: settings.rerankMinScore ?? undefined } }
+            : {}),
+          ...(settings.hybridSearch ? { hybrid: { weight: settings.keywordWeight ?? null } } : {}),
+          keywordIndex: deps.keywordIndex,
+          vectorStoreAdapter: deps.vectorStoreAdapter,
+          context,
+          collectionVerified: true,
+        });
+        assertRequestedStepsRan(search);
+        const passages = search.sources.flatMap((source) =>
+          source.sourcePath === undefined || source.distanceScore === undefined
+            ? []
+            : [{ sourcePath: source.sourcePath, content: source.content, distance: source.distanceScore }],
+        );
+        const elapsed = (search as { timings?: { totalMs?: number } }).timings?.totalMs ?? Date.now() - startedAt;
+        results.push(measureQuestion(question, passages, settings, Math.round(elapsed)));
+        consecutiveErrors = 0;
+      } catch (caught) {
+        // One question that cannot be searched is not a miss and never fails the run: it is recorded with its
+        // error and left out of the shares. What fails the run is evidence the breakage is not the question's:
+        // several in a row, or nothing measured at all (checked after the loop).
+        const message = presentableError(caught, physicalCollection);
+        console.error(`[evaluation] run ${run.id}, question ${question.id}:`, message);
+        results.push(erroredQuestionResult(question, message));
+        consecutiveErrors += 1;
+        if (consecutiveErrors >= EVAL_CONSECUTIVE_ERROR_LIMIT) {
+          throw new EvalRunFailure(`${EVAL_CONSECUTIVE_ERROR_LIMIT} questions in a row could not be searched, so the run stops here. The last: ${message}`);
+        }
+      }
       await deps.registry.updateEvalRunProgress({ id: run.id, progressDone: results.length });
+    }
+    const firstError = results.find((result) => result.error !== null)?.error;
+    if (results.length > 0 && results.every((result) => result.error !== null)) {
+      throw new EvalRunFailure(`No question of the run could be searched. The first error: ${firstError}`);
     }
     await deps.registry.finishEvalRun({ id: run.id, status: "done", summary: summarizeResults(results), results });
   } catch (caught) {
-    // As a request answers them: a store that cannot be reached or lost the index has its own words.
-    const error = vectorStoreErrorToRagQueryError(caught, { stage: "during-request", collectionName: physicalCollection }) ?? caught;
-    const message = error instanceof EvalRunFailure || error instanceof RagQueryError || error instanceof HttpError
-      ? error.message
-      : "The run failed with an internal error; the server log has the details.";
-    console.error(`[evaluation] run ${run.id} failed:`, error);
+    const message = presentableError(caught, physicalCollection);
+    console.error(`[evaluation] run ${run.id} failed:`, caught);
     await deps.registry.finishEvalRun({ id: run.id, status: "failed", error: message }).catch((finishError) => {
       console.error(`[evaluation] run ${run.id}: recording the failure failed too:`, finishError);
     });
   }
+}
+
+/**
+ * The words a run or a question may fail with in front of a client: the domain errors' own messages, and a
+ * generic sentence for anything internal (it can carry paths or SQL — the server log has the details).
+ */
+function presentableError(caught: unknown, physicalCollection: string): string {
+  // As a request answers them: a store that cannot be reached or lost the index has its own words.
+  const error = vectorStoreErrorToRagQueryError(caught, { stage: "during-request", collectionName: physicalCollection }) ?? caught;
+  return error instanceof EvalRunFailure || error instanceof RagQueryError || error instanceof HttpError
+    ? error.message
+    : "An internal error; the server log has the details.";
 }

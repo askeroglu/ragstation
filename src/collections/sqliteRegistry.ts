@@ -311,6 +311,7 @@ function evalRunFromRow(row: Record<string, unknown>): EvalRun {
     collectionId: row.collection_id as string,
     status: row.status as EvalRun["status"],
     overrides: parse<EvalRun["overrides"]>("overrides_json") ?? null,
+    settings: parse<EvalRun["settings"]>("settings_json"),
     questions: parse<EvalRun["questions"]>("questions_json") ?? [],
     progressDone: (row.progress_done as number) ?? 0,
     progressTotal: (row.progress_total as number) ?? 0,
@@ -485,6 +486,7 @@ function initializeSchema(db: SqliteDatabase): void {
       tenant_id TEXT NOT NULL,
       status TEXT NOT NULL,
       overrides_json TEXT,
+      settings_json TEXT,
       questions_json TEXT NOT NULL,
       progress_done INTEGER NOT NULL DEFAULT 0,
       progress_total INTEGER NOT NULL DEFAULT 0,
@@ -698,6 +700,8 @@ function migrateSchema(db: SqliteDatabase): void {
   ensureColumn(db, "index_jobs", "requested_by", "TEXT");
   // Per-service concurrency.
   ensureColumn(db, "embedding_services", "max_parallel_requests", "INTEGER NOT NULL DEFAULT 1");
+  // The effective search settings an evaluation run searched with.
+  ensureColumn(db, "collection_eval_runs", "settings_json", "TEXT");
   ensureColumn(db, "local_models", "suggestions_from", "TEXT");
   ensureColumn(db, "local_models", "test_hit_at_1", "REAL");
   ensureColumn(db, "local_models", "note", "TEXT");
@@ -1137,11 +1141,12 @@ class SqliteCollectionRegistry implements CollectionRegistry, AdminUserStore, Se
       ).run(run.collectionId, run.collectionId, MAX_EVAL_RUNS_KEPT - 1);
       this.db.prepare(
         `INSERT INTO collection_eval_runs
-           (id, collection_id, tenant_id, status, overrides_json, questions_json, progress_done, progress_total, summary_json, results_json, error, started_at, finished_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           (id, collection_id, tenant_id, status, overrides_json, settings_json, questions_json, progress_done, progress_total, summary_json, results_json, error, started_at, finished_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         run.id, run.collectionId, run.tenantId, run.status,
         run.overrides === null ? null : JSON.stringify(run.overrides),
+        run.settings === null ? null : JSON.stringify(run.settings),
         JSON.stringify(run.questions),
         run.progressDone, run.progressTotal,
         run.summary === null ? null : JSON.stringify(run.summary),
@@ -1199,6 +1204,16 @@ class SqliteCollectionRegistry implements CollectionRegistry, AdminUserStore, Se
     this.db.prepare("DELETE FROM collection_eval_runs WHERE id = ? AND collection_id = ? AND tenant_id = ?").run(
       input.runId, input.collectionId, input.tenantId,
     );
+  }
+
+  async cancelEvalRun(input: { tenantId: string; collectionId: string; runId: string }): Promise<boolean> {
+    // Atomic: only a running run is cancelled. The runner reads the row before every question and stops; a
+    // question already in flight finishes its search but is never recorded (finishEvalRun writes only a running
+    // row), so a cancelled run keeps no half-results — its progress says where it was stopped.
+    const result = this.db.prepare(
+      "UPDATE collection_eval_runs SET status = 'cancelled', finished_at = ? WHERE id = ? AND collection_id = ? AND tenant_id = ? AND status = 'running'",
+    ).run(new Date().toISOString(), input.runId, input.collectionId, input.tenantId);
+    return result.changes > 0;
   }
 
   async interruptRunningEvalRuns(): Promise<number> {
