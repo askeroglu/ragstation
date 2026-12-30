@@ -177,17 +177,18 @@ describe("evaluation end to end (docker vector store + built-in model + real ret
     );
 
     // The pin that matters: per-question ranks equal what an independent direct search measures for the same
-    // question — the run is the real retrieval path, not a lookalike.
+    // question — the run is the real retrieval path, not a lookalike. The direct search mirrors how the run
+    // measures: deep and unfiltered.
     const results = run.results as Array<{ question: string; firstHitRank: number | null; expectFile: string | null; passages: Array<{ sourcePath: string; hit: boolean }> }>;
     const embedding = defaultEmbeddingTarget();
     for (const result of results.filter((r) => r.expectFile !== null)) {
       const direct = await retrieveSources(result.question, {
         collectionName: physical,
-        k: 5,
+        k: 10,
         runtimeConfig,
         embeddingProvider: embedding.provider,
         embeddingModel: embedding.model,
-        retrievalDistanceThreshold: 1.2,
+        retrievalDistanceThreshold: Number.MAX_SAFE_INTEGER,
         hybrid: { weight: null },
         keywordIndex,
       });
@@ -198,14 +199,34 @@ describe("evaluation end to end (docker vector store + built-in model + real ret
     }
   });
 
-  it("overrides change what the run measures: a tiny k cannot hold every hit", async () => {
+  it("a tiny k override does not shallow the measurement: hitVisible, not the depth, carries it", async () => {
     const started = await call("POST", `/v1/admin/collections/${collectionId}/evaluation/runs`, {
       body: { overrides: { retrievalK: 1 } },
     });
     assert.equal(started.status, 201);
     const run = await runToDone(started.body.run.id);
-    const results = run.results as Array<{ passages: unknown[] }>;
-    assert.ok(results.every((r) => r.passages.length <= 1), "k=1 reaches the search: at most one passage per question");
-    assert.equal((run.overrides as { retrievalK?: number }).retrievalK, 1, "the run records what it searched with");
+    const results = run.results as Array<{ passages: unknown[]; firstHitRank: number | null; hitVisible: boolean; error: string | null; question: string; expectFile: string | null; expectContains: string | null }>;
+    // The measurement searches deep whatever the override — k truncates what a live user would see (hitVisible),
+    // never what is measured, so two runs compare like with like.
+    assert.ok(results.some((r) => r.passages.length > 1), "measured deep even with k=1: the depth is the evaluation's, not the setting's");
+    assert.equal((run.overrides as { retrievalK?: number }).retrievalK, 1, "the run records the override");
+    assert.equal(run.settings?.retrievalK, 1, "and the effective settings snapshot carries it");
+    // hitVisible is the live search's: the one passage a direct search with k=1 and the threshold returns.
+    const embedding = defaultEmbeddingTarget();
+    for (const result of results.filter((r) => r.error === null && r.expectFile !== null)) {
+      const direct = await retrieveSources(result.question, {
+        collectionName: physical,
+        k: 1,
+        runtimeConfig,
+        embeddingProvider: embedding.provider,
+        embeddingModel: embedding.model,
+        retrievalDistanceThreshold: 1.2,
+        hybrid: { weight: null },
+        keywordIndex,
+      });
+      const visible = direct.sources.some((source) => source.sourcePath?.endsWith(result.expectFile!) && source.content.includes(result.expectContains!));
+      assert.equal(result.hitVisible, visible, result.question);
+    }
+    assert.equal(typeof run.summary?.hitVisible, "number");
   });
 });

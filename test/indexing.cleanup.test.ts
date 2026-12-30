@@ -706,7 +706,7 @@ describe("evaluation runs at startup", () => {
       retrievalDistanceThreshold: 1,
     });
     await serverRegistry.createEvalRun({
-      id: "left-over", collectionId: collection.id, tenantId: context.tenantId, status: "running", overrides: null,
+      id: "left-over", collectionId: collection.id, tenantId: context.tenantId, status: "running", overrides: null, settings: null,
       questions: [], progressDone: 0, progressTotal: 0, summary: null, results: null, error: null,
       startedAt: new Date().toISOString(), finishedAt: null,
     });
