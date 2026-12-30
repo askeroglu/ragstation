@@ -1480,7 +1480,7 @@ export function createAdminRouter(deps: AppDependencies, runtimeConfig: Resolved
       // Hidden temp name: scans skip it, and a failed upload never replaces an existing document.
       filename: (_req, _file, callback) => callback(null, `${UPLOAD_TEMP_PREFIX}${randomUUID()}`),
     }),
-    // File names are sent as UTF-8 by browsers and curl; the multer default (latin1) garbles e.g. Turkish names.
+    // File names are sent as UTF-8 by browsers and most tools; the multer default (latin1) garbles e.g. Turkish names.
     defParamCharset: "utf8",
     limits: {
       fileSize: runtimeConfig.uploadMaxFileSizeBytes,
