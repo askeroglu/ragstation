@@ -473,7 +473,8 @@ paths:
         `ragstation_read_document_part` (one run of one document in file order — a span of pages, one section
         or the document from its beginning — as continuous text, at most 20,000 characters and 48 chunks an
         answer, continued with its continuationPassageId when the part is longer; the read matches nothing:
-        it follows the file's own order in the index, and a document taken out of search is not read),
+        it follows the file's own order in the index, a section path that repeats is read at its first place only,
+        and a document taken out of search is not read),
         `ragstation_list_collections` (the key's collection: what it holds and whether it
         can be searched) and `ragstation_list_documents` (the collection's documents before searching: file
         names, sizes, last-modified dates, OCR need and whether an administrator took one out of search,
@@ -482,8 +483,8 @@ paths:
         collection access key is required: no admin session, no header-only request. One message per request: a
         JSON-RPC batch is refused (400, -32600). Every request counts against the key's
         rate limit; every tool call writes one audit row (details.transport `mcp`,
-        details.tool naming the tool; operation `retrieve` for the two that search and `read` for the two that
-        list). Errors
+        details.tool naming the tool; operation `retrieve` for the three that return document text and `read`
+        for the two that list). Errors
         before the protocol (key, origin, rate limit, body) are ApiErrorResponse bodies; protocol errors are
         JSON-RPC errors, and a failed tool call is a tool result with `isError` true whose text starts with the
         error code, is worded for the tool that failed, says whether to try again, and never carries the error's
@@ -8253,8 +8254,8 @@ components:
           additionalProperties: true
           description: >-
             Safe JSON metadata for the operator. Every tool call of the MCP server (POST /v1/rag/mcp) writes one row
-            with details.transport "mcp" and details.tool naming the tool, so the tools can be told apart: the two
-            that search write operation "retrieve" and the two that list write "read". The protocol's own requests
+            with details.transport "mcp" and details.tool naming the tool, so the tools can be told apart: the three
+            that return document text write operation "retrieve" and the two that list write "read". The protocol's own requests
             (initialize, tools/list) write no row. A request the key's rate limit turned away is written by the rate
             limiter with no transport and no tool and details.path "/v1/rag/mcp". The channel filter of this route
             reads details.path and details.origin.

@@ -1528,7 +1528,7 @@ Browse the server folders root. Capability: `manageSourceFolders` (admins); no a
 
 An app or a website reads a collection through the public RAG API with a **collection access key** (`Authorization: Bearer <key>`; rules, CORS and errors in [Access keys](./user_api_endpoints.md#access-keys-websites-and-cors)). Keys and the code that uses them are managed here; the admin panel's **Access keys** and **Code samples** tabs are a client of these routes.
 
-A key is **publishable** (its scope and what protects the collection: [Access keys](./user_api_endpoints.md#access-keys-websites-and-cors)), so it is stored in plain text and returned to admins. Deleting the collection deletes its keys. Every key route needs `manageAccessKeys` (admins); responses that contain a key have `Cache-Control: no-store`. Creating, changing and deleting a key are recorded in the collection's activity log (`access_key_create`, `access_key_update`, `access_key_delete`, with `details.accessKeyId` and `details.accessKeyName`).
+A key is **publishable** (its scope and what protects the collection: [Access keys](./user_api_endpoints.md#access-keys-websites-and-cors)), so it is stored in plain text and returned to admins. Whoever holds a key can read the collection's documents whole, not only search them (the MCP tool `ragstation_read_document_part`). Deleting the collection deletes its keys. Every key route needs `manageAccessKeys` (admins); responses that contain a key have `Cache-Control: no-store`. Creating, changing and deleting a key are recorded in the collection's activity log (`access_key_create`, `access_key_update`, `access_key_delete`, with `details.accessKeyId` and `details.accessKeyName`).
 
 Access key object:
 
