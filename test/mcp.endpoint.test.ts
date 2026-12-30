@@ -606,7 +606,8 @@ describe("the MCP endpoint", () => {
       assert.equal(shown.collectionId, own.id);
       assert.equal(shown.fileCount, 2, "only the files the indexer reads are counted");
       assert.deepEqual(shown.documents.map((entry: any) => entry.file), ["handbook.pdf", "policies/leave.md"], "sorted by file name, relative to the folder");
-      assert.deepEqual(Object.keys(shown.documents[0]).sort(), ["file", "modifiedAt", "ocrNeed", "sizeBytes"], "the four fields, nothing else");
+      assert.deepEqual(Object.keys(shown.documents[0]).sort(), ["file", "includeInSearch", "modifiedAt", "ocrNeed", "sizeBytes"], "the five fields, nothing else");
+      assert.equal(shown.documents[0].includeInSearch, true, "nothing was taken out of search");
       assert.equal(shown.documents[0].sizeBytes, 1);
       assert.match(shown.documents[0].modifiedAt, /^\d{4}-\d{2}-\d{2}T/);
       assert.equal(shown.documents[0].ocrNeed, null, "nothing read it yet");
@@ -681,8 +682,63 @@ describe("the MCP endpoint", () => {
       assert.equal(shown.fileCount, 205);
       assert.equal(shown.documents.length, 200, "the bound holds whatever the collection holds");
       assert.equal(shown.omittedDocuments, 5);
-      assert.match(shown.note, /^5 more documents were left out to keep the result small/);
+      assert.match(shown.note, /^5 more documents after this page/);
       assert.equal(shown.documents[0].file, "doc-0000.md", "the first of the sorted names");
+      assert.equal(shown.nextCursor, "doc-0199.md", "the page ends with its last name, and the cursor continues there");
+
+      // The next page is the rest, nothing repeated or swallowed.
+      const continued = await legacy("tools/call", { name: DOCUMENTS, arguments: { from: shown.nextCursor } }, bearer);
+      const rest = continued.message.result.structuredContent;
+      assert.deepEqual(rest.documents.map((entry: any) => entry.file), ["doc-0200.md", "doc-0201.md", "doc-0202.md", "doc-0203.md", "doc-0204.md"]);
+      assert.equal(rest.nextCursor, undefined, "the last page continues nowhere");
+      assert.equal(rest.omittedDocuments, undefined);
+    } finally {
+      rmSync(uploadsDir, { recursive: true, force: true });
+    }
+  });
+
+  it("flags a document an administrator took out of search instead of listing it as searchable", async () => {
+    const uploadsDir = mkdtempSync(path.join(os.tmpdir(), "rag-mcp-docs-"));
+    try {
+      const { registry: reg } = await start({ uploadsDir });
+      const { own, bearer } = await seed(reg);
+      const folder = path.join(uploadsDir, own.id);
+      mkdirSync(folder, { recursive: true });
+      writeFileSync(path.join(folder, "handbook.pdf"), "a");
+      writeFileSync(path.join(folder, "draft.md"), "b");
+      await reg.hideDocument({ tenantId: tenantA.tenantId, collectionId: own.id, fileName: "draft.md", hiddenBy: "admin" });
+
+      const called = await legacy("tools/call", { name: DOCUMENTS, arguments: {} }, bearer);
+      const shown = called.message.result.structuredContent;
+      const draft = shown.documents.find((entry: any) => entry.file === "draft.md");
+      const handbook = shown.documents.find((entry: any) => entry.file === "handbook.pdf");
+      assert.equal(draft.includeInSearch, false, "the hidden document is listed — it is the collection's own — but flagged, so the model is not sent searching it");
+      assert.equal(handbook.includeInSearch, true);
+    } finally {
+      rmSync(uploadsDir, { recursive: true, force: true });
+    }
+  });
+
+  it("narrows the list to one folder, and pages within it", async () => {
+    const uploadsDir = mkdtempSync(path.join(os.tmpdir(), "rag-mcp-docs-"));
+    try {
+      const { registry: reg } = await start({ uploadsDir });
+      const { own, bearer } = await seed(reg);
+      const folder = path.join(uploadsDir, own.id);
+      mkdirSync(path.join(folder, "reports", "2026"), { recursive: true });
+      writeFileSync(path.join(folder, "handbook.pdf"), "a");
+      writeFileSync(path.join(folder, "reports", "2026", "q1.md"), "b");
+      writeFileSync(path.join(folder, "reports", "2026", "q2.md"), "c");
+
+      const called = await legacy("tools/call", { name: DOCUMENTS, arguments: { folder: "reports/" } }, bearer);
+      const shown = called.message.result.structuredContent;
+      assert.deepEqual(shown.documents.map((entry: any) => entry.file), ["reports/2026/q1.md", "reports/2026/q2.md"], "the folder's own documents, recursively");
+      assert.equal(shown.fileCount, 2, "the count of the narrowed list");
+
+      const paged = await legacy("tools/call", { name: DOCUMENTS, arguments: { folder: "reports", limit: 1 } }, bearer);
+      const page = paged.message.result.structuredContent;
+      assert.deepEqual(page.documents.map((entry: any) => entry.file), ["reports/2026/q1.md"], "folder without the trailing slash reads the same");
+      assert.equal(page.nextCursor, "reports/2026/q1.md");
     } finally {
       rmSync(uploadsDir, { recursive: true, force: true });
     }

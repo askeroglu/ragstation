@@ -29,7 +29,6 @@ An item here says what we want, not how it will be built. Before you write code 
 
 ### Apps and AI assistants
 
-- **The whole document list over MCP.** The MCP tool `ragstation_list_documents` returns at most 200 documents, sorted by file name, with `fileCount` and a note saying how many were left out; the limit is fixed in code. A search still reads every document, but in a collection of 2,000 documents an assistant sees only the first 200 names, so it can name the others in `files` only when a search result has cited them. Planned: page through the list, or filter it by name or folder. Noted 2026-12-25.
 
 ### Admin panel
 
