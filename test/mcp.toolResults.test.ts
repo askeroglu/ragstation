@@ -10,7 +10,7 @@ import { BuiltinEmbeddings } from "../src/embeddings/builtin.js";
 import { DEFAULT_BUILTIN_EMBEDDING_MODEL } from "../src/embeddings/models.js";
 import { config, MAX_RETRIEVAL_K, type ResolvedConfig } from "../src/config.js";
 import { HttpError } from "../src/http/errors.js";
-import { MAX_FILE_NAME_CHARS, MAX_LISTED_DOCUMENTS, MAX_PASSAGE_ID_CHARS, MAX_PASSAGE_RANGE_CHUNKS, MAX_READ_AROUND_CHUNKS, collectionFilePrefixes, collectionSummary, documentFileName, documentsResultForModel, parsePassageId, passageIdFor, quotedAdminText, readAroundForModel, searchResultForModel, toolError } from "../src/mcp/toolResults.js";
+import { MAX_FILE_NAME_CHARS, MAX_LISTED_DOCUMENTS, MAX_PASSAGE_ID_CHARS, MAX_PASSAGE_RANGE_CHUNKS, MAX_READ_AROUND_CHUNKS, chunkInPartWindow, collectionFilePrefixes, collectionSummary, documentFileName, documentsResultForModel, parsePassageId, passageIdFor, quotedAdminText, readAroundForModel, readDocumentPartForModel, searchResultForModel, toolError, verifyContinuationPassage, type DocumentPartWindow } from "../src/mcp/toolResults.js";
 import { buildNeighbourContext, NEIGHBOUR_WINDOW_MAX, neighbourChunkIndexes } from "../src/neighbours.js";
 import { RagQueryError, retrieveSources, type RetrievalResult } from "../src/rag.js";
 import { fakeVectorStoreAdapter } from "./helpers/fakeVectorStore.js";
@@ -561,6 +561,173 @@ describe("documentsResultForModel", () => {
     assert.deepEqual(empty, { collectionId: "c", fileCount: 0, documents: [], note: "The collection holds no documents yet." });
     const shown = documentsResultForModel({ collectionId: "c", files: [doc("scan.png", { ocrNeed: "image_file" })] });
     assert.equal(shown.documents[0]!.ocrNeed, "image_file");
+  });
+});
+
+describe("readDocumentPartForModel", () => {
+  const partChunk = (chunkIndex: number, sourcePath: string, content: string, metadata: Record<string, unknown> = {}) =>
+    new Document({ pageContent: content, metadata: { sourcePath, chunkIndex, ...metadata } });
+  const manual = file("manual.pdf");
+  // One file, chunks 0-9, chunk i carrying page i+1: the index a part read runs against.
+  const manualChunks = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((index) =>
+    partChunk(index, manual, `page-${index + 1}-text`, { pageNumber: index + 1, pageEnd: index + 1 }));
+  const fetcher = (chunks: Document[]) => async (indexes: number[]) =>
+    indexes.map((index) => chunks.find((doc) => doc.metadata.chunkIndex === index)).filter((doc): doc is Document => doc !== undefined);
+  const readInput = {
+    collection, runtimeConfig, storedPaths: [manual], window: {} as DocumentPartWindow,
+    forwardFrom: 0, fetchChunks: fetcher(manualChunks),
+  };
+
+  it("reads a window of pages in file order, joined, however far into it the anchor sits", async () => {
+    // The anchor search hit page 5 (chunk 4); the read still starts at page 3, the window's own start.
+    const outcome = await readDocumentPartForModel({
+      ...readInput, window: { pageStart: 3, pageEnd: 5 }, forwardFrom: 4, backwardFrom: 3,
+    });
+    assert.equal(outcome.content, "page-3-text\npage-4-text\npage-5-text");
+    assert.equal(outcome.location, "page 3");
+    assert.equal(outcome.endLocation, "page 5");
+    assert.equal(outcome.continuationPassageId, undefined, "the whole window fits: nothing continues");
+  });
+
+  it("reads one section and stops at the next", async () => {
+    const sectioned = [
+      partChunk(0, file("guide.md"), "intro", { section: "Introduction" }),
+      partChunk(1, file("guide.md"), "install-1", { section: "Installation" }),
+      partChunk(2, file("guide.md"), "install-2", { section: "Installation" }),
+      partChunk(3, file("guide.md"), "usage", { section: "Usage" }),
+    ];
+    const outcome = await readDocumentPartForModel({
+      collection, runtimeConfig, storedPaths: [file("guide.md")], window: { section: "Installation" },
+      forwardFrom: 1, backwardFrom: 0, fetchChunks: fetcher(sectioned),
+    });
+    assert.equal(outcome.content, "install-1\ninstall-2");
+  });
+
+  it("stops at the file's boundary in both directions, whatever the indexes hold beyond it", async () => {
+    const mixed = [
+      partChunk(0, file("other.md"), "other-0", { pageNumber: 1 }),
+      ...manualChunks.slice(0, 4).map((doc, position) => partChunk(position + 1, manual, doc.pageContent, { pageNumber: position + 2, pageEnd: position + 2 })),
+      partChunk(5, file("next.md"), "next-0", { pageNumber: 1 }),
+    ];
+    const outcome = await readDocumentPartForModel({
+      collection, runtimeConfig, storedPaths: [manual], window: {},
+      forwardFrom: 3, backwardFrom: 2, fetchChunks: fetcher(mixed),
+    });
+    assert.equal(outcome.content, "page-1-text\npage-2-text\npage-3-text\npage-4-text", "neither the previous nor the next file is read");
+    assert.equal(outcome.continuationPassageId, undefined, "the file ended: no continuation");
+  });
+
+  it("joins overlapping chunks without repeating the overlap", async () => {
+    const overlapping = [
+      partChunk(0, manual, "the quick brown fox jumps high", { pageNumber: 1 }),
+      partChunk(1, manual, "brown fox jumps high over the lazy dog", { pageNumber: 1 }),
+    ];
+    const outcome = await readDocumentPartForModel({
+      collection, runtimeConfig, storedPaths: [manual], window: {},
+      forwardFrom: 0, fetchChunks: fetcher(overlapping),
+    });
+    assert.equal(outcome.content, "the quick brown fox jumps high over the lazy dog");
+  });
+
+  it("spends the text budget on whole chunks and continues with a passageId", async () => {
+    const outcome = await readDocumentPartForModel({
+      ...readInput, forwardFrom: 0, maxTextChars: 30,
+    });
+    // 30 chars hold two chunks of 11 ("page-1-text", "page-2-text") plus the joining, not three.
+    assert.equal(outcome.content, "page-1-text\npage-2-text");
+    assert.ok(outcome.continuationPassageId, "the budget stopped the read before the file's end");
+    assert.match(outcome.note!, /continuationPassageId/);
+
+    // The continuation verifies and reads on right after it.
+    const passage = parsePassageId(outcome.continuationPassageId!)!;
+    const anchorIndexes: number[] = [];
+    for (let index = passage.start; index <= passage.end; index += 1) anchorIndexes.push(index);
+    const anchorChunks = await fetcher(manualChunks)(anchorIndexes);
+    const verified = verifyContinuationPassage(anchorChunks, passage, { name: "manual.pdf", sourcePath: manual });
+    assert.equal(verified, manual, "the continuation id verifies against its document");
+    const next = await readDocumentPartForModel({
+      ...readInput, forwardFrom: passage.end + 1, fetchChunks: fetcher(manualChunks), maxTextChars: 30, continued: true,
+    });
+    assert.equal(next.content, "page-3-text\npage-4-text", "the read goes on where the first one stopped");
+  });
+
+  it("answers an empty part with a note, for a window nothing of the file is in", async () => {
+    const outcome = await readDocumentPartForModel({
+      ...readInput, window: { pageStart: 40, pageEnd: 45 }, forwardFrom: 5, backwardFrom: 4,
+    });
+    assert.equal(outcome.content, "");
+    assert.match(outcome.note!, /No passage of this document is in that part/);
+  });
+
+  it("says the part is read to its end when a continuation finds nothing more", async () => {
+    // The continuation starts past the last chunk: nothing follows.
+    const outcome = await readDocumentPartForModel({
+      ...readInput, forwardFrom: 10, continued: true,
+    });
+    assert.equal(outcome.content, "");
+    assert.match(outcome.note!, /read to its end/);
+  });
+
+  it("matches the file by the anchor's own stored path when the index was built in another root", async () => {
+    const foreignRoot = `/app/data/collections/handbook/manual.pdf`;
+    const foreignChunks = [0, 1].map((index) => partChunk(index, foreignRoot, `foreign-${index}`, { pageNumber: index + 1 }));
+    const outcome = await readDocumentPartForModel({
+      collection, runtimeConfig, storedPaths: [manual, foreignRoot], window: {},
+      forwardFrom: 0, fetchChunks: fetcher(foreignChunks),
+    });
+    assert.equal(outcome.content, "foreign-0\nforeign-1", "both roots' spellings of the file's path are the file");
+  });
+
+  it("reads chunks that span pages into the window they reach", async () => {
+    // One chunk covering pages 28-32 belongs to the window 30-35 although it starts before it.
+    const spanning = [
+      partChunk(0, manual, "spanning", { pageNumber: 28, pageEnd: 32 }),
+      partChunk(1, manual, "inside", { pageNumber: 33, pageEnd: 33 }),
+    ];
+    assert.equal(chunkInPartWindow(spanning[0]!, { pageStart: 30, pageEnd: 35 }), true);
+    assert.equal(chunkInPartWindow(spanning[0]!, { pageStart: 33, pageEnd: 35 }), false, "and not into one it only precedes");
+    assert.equal(chunkInPartWindow(spanning[1]!, { pageStart: 30, pageEnd: 35 }), true);
+    // A chunk without page numbers is in no page window, whatever else it carries.
+    assert.equal(chunkInPartWindow(partChunk(2, manual, "plain"), { pageStart: 1 }), false);
+    assert.equal(chunkInPartWindow(partChunk(2, manual, "plain"), {}), true, "but in the empty window");
+  });
+});
+
+describe("verifyContinuationPassage", () => {
+  const vChunk = (chunkIndex: number, sourcePath: string, content: string) =>
+    new Document({ pageContent: content, metadata: { sourcePath, chunkIndex } });
+  const manualPath = file("manual.pdf");
+  const chunks = [0, 1].map((index) => vChunk(index, manualPath, `c${index}`));
+  const document = { name: "manual.pdf", sourcePath: manualPath };
+  const goodId = parsePassageId(passageIdFor(0, 1, "c0\nc1"))!;
+
+  it("answers the stored path for the passage the read itself issued", () => {
+    assert.equal(verifyContinuationPassage(chunks, goodId, document), manualPath);
+  });
+
+  it("refuses a text that is not the id's, an id of another file, and gaps", () => {
+    assert.equal(verifyContinuationPassage(chunks, { ...goodId, hash: "wrong" }, document), null);
+    assert.equal(verifyContinuationPassage(chunks, goodId, { name: "other.pdf", sourcePath: file("other.pdf") }), null);
+    assert.equal(verifyContinuationPassage([chunks[0]!], goodId, document), null, "a missing chunk breaks the run");
+  });
+
+  it("accepts the same document under another root's prefix, segment for segment", () => {
+    const foreignPath = `/app/data/collections/handbook/manual.pdf`;
+    const foreignChunks = [0, 1].map((index) => vChunk(index, foreignPath, `c${index}`));
+    assert.equal(verifyContinuationPassage(foreignChunks, goodId, document), foreignPath);
+    // But a suffix-alike name of another document is not it.
+    const alike = `/app/data/collections/handbook/sub/manual.pdf`.split("/");
+    const alikePath = alike.join("/");
+    assert.equal(
+      verifyContinuationPassage([0, 1].map((index) => vChunk(index, alikePath, `c${index}`)), goodId, { name: "manual.pdf", sourcePath: manualPath }, ["manual.pdf", "sub/manual.pdf"]),
+      null,
+      "sub/manual.pdf is not manual.pdf: the collection's own list says the path is the other document's",
+    );
+    // And the document inside its folder is found under any root.
+    assert.equal(
+      verifyContinuationPassage(foreignChunks, goodId, { name: "manual.pdf", sourcePath: `/other/root/manual.pdf` }),
+      foreignPath,
+    );
   });
 });
 

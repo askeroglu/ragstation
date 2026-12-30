@@ -750,6 +750,8 @@ Tools:         ${promptValue(MCP_TOOL_NAMES.list)} (no arguments: the key's coll
                  folders, \`metadata\` — only the passages carrying the fields it names: the matching passages)
                ${promptValue(MCP_TOOL_NAMES.readAround)} (\`passageId\` from a search result, and optionally \`before\` and \`after\` — how many
                  passages to read on each side: the passages around it)
+               ${promptValue(MCP_TOOL_NAMES.readPart)} (\`file\`, and optionally \`pageStart\` and \`pageEnd\` — a span of pages, \`section\` — one
+                 section, \`passageId\` — read on after a previous read: the part's text in file order)
 
 The tools only read: they search this one collection and list its documents, and write nothing. Use an address the
 client's computer reaches; localhost works only on the server's own computer.
@@ -781,7 +783,7 @@ server name: ${promptValue(mcpServerName(input.displayName))}
 url: ${promptValue(mcpUrl(input))}
 transport: Streamable HTTP
 header: ${promptValue(`Authorization: Bearer ${key}`)}
-tools: ${promptValue(MCP_TOOL_NAMES.list)}, ${promptValue(MCP_TOOL_NAMES.documents)}, ${promptValue(MCP_TOOL_NAMES.search)}, ${promptValue(MCP_TOOL_NAMES.readAround)}
+tools: ${promptValue(MCP_TOOL_NAMES.list)}, ${promptValue(MCP_TOOL_NAMES.documents)}, ${promptValue(MCP_TOOL_NAMES.search)}, ${promptValue(MCP_TOOL_NAMES.readAround)}, ${promptValue(MCP_TOOL_NAMES.readPart)}
 ${MCP_PROMPT_BLOCK_END}
 
 Do this, in this order:
