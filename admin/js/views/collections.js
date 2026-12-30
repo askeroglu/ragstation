@@ -122,7 +122,7 @@ export function renderCollections() {
     }
 
     state.collections.forEach((collection) => {
-        const card = createEl("button", "group relative rounded-lg border border-slate-200 bg-white p-6 text-left shadow-xs transition-all hover:shadow-md focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-600");
+        const card = createEl("button", "group relative rounded-lg border border-slate-200 bg-white p-6 text-left shadow-xs transition-all hover:border-indigo-400 hover:bg-slate-50 hover:shadow-md focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-600");
         card.type = "button";
         // Opening another collection leaves this one: unsaved changes are asked about first.
         card.addEventListener("click", () => {
@@ -137,11 +137,11 @@ export function renderCollections() {
         const source = collection.sourceFolder
             ? createEl("p", "mt-2 break-all-words text-xs text-slate-500", `Server folder: ${collection.sourceFolder}`)
             : null;
-        const footer = createEl("div", "mt-4 grid grid-cols-1 gap-2 border-t border-slate-100 pt-4 text-[10px] font-medium uppercase tracking-wider text-slate-500 sm:grid-cols-3");
+        // The footer's glanceable facts. The index version once stood here too and never survived the width:
+        // truncated after a few characters it was noise in every single card, and the inspector's technical
+        // details carry it in full — so what remains is what one actually scans for.
+        const footer = createEl("div", "mt-4 flex items-center justify-between gap-2 border-t border-slate-100 pt-4 text-[10px] font-medium uppercase tracking-wider text-slate-500");
         footer.appendChild(createEl("span", "", `Chunks: ${formatCount(collection.chunkCount)}`));
-        const version = createEl("span", "truncate", `Version: ${collection.activeVersion || "-"}`);
-        version.title = collection.activeVersion || "";
-        footer.appendChild(version);
         const updated = createEl("span", "", formatRelativeTime(collection.updatedAt));
         if (collection.updatedAt) updated.title = `Updated ${formatDateTime(collection.updatedAt)}`;
         footer.appendChild(updated);
