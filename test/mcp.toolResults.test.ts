@@ -534,6 +534,7 @@ describe("documentsResultForModel", () => {
     const second = documentsResultForModel({ collectionId: "c", files, maxDocuments: 2, cursor: first.nextCursor });
     assert.deepEqual(second.documents.map((entry) => entry.file), ["c.md", "d.md"], "strictly after the cursor, nothing repeated or swallowed");
     assert.equal(second.omittedDocuments, undefined, "the last page has no cursor");
+    assert.equal(second.fileCount, 4, "the size of the whole list on every page, not of what was left");
     assert.equal(second.nextCursor, undefined);
   });
 
@@ -541,6 +542,28 @@ describe("documentsResultForModel", () => {
     const files = ["a", "c", "d"].map((name) => doc(`${name}.md`));
     const shown = documentsResultForModel({ collectionId: "c", files, maxDocuments: 2, cursor: "b.md" });
     assert.deepEqual(shown.documents.map((entry) => entry.file), ["c.md", "d.md"], "b.md deleted between calls: the keyset page is by sort order, not by position");
+  });
+
+  it("pages names that read the same on one line without swallowing any of them", () => {
+    // Two names of a server folder that differ only in what the one-line form strips or cuts.
+    const long = "x".repeat(MAX_FILE_NAME_CHARS);
+    for (const names of [["a\tb.md", "a b.md"], [`${long}1.md`, `${long}2.md`]]) {
+      const files = names.map((name, index) => doc(name, { sizeBytes: index }));
+      const first = documentsResultForModel({ collectionId: "c", files, maxDocuments: 1 });
+      const second = documentsResultForModel({ collectionId: "c", files, maxDocuments: 1, cursor: first.nextCursor });
+      assert.deepEqual([first, second].flatMap((page) => page.documents.map((entry) => entry.sizeBytes)).sort(), [0, 1]);
+      assert.equal(second.nextCursor, undefined);
+    }
+  });
+
+  it("matches a folder as the search's `files` does: letter case and Turkish letters, word for word first", () => {
+    const files = [doc("Raporlar/İç/a.md"), doc("notlar/b.md"), doc("Notlar/c.md")];
+    const folded = documentsResultForModel({ collectionId: "c", files, folder: "raporlar/ic" });
+    assert.deepEqual(folded.documents.map((entry) => entry.file), ["Raporlar/İç/a.md"]);
+    const exact = documentsResultForModel({ collectionId: "c", files, folder: "Notlar" });
+    assert.deepEqual(exact.documents.map((entry) => entry.file), ["Notlar/c.md"], "the folder written so, not its namesake");
+    const root = documentsResultForModel({ collectionId: "c", files, folder: "/" });
+    assert.equal(root.fileCount, 3, "the root is the whole list");
   });
 
   it("narrows the list to one folder before paging it, with or without the trailing slash", () => {
