@@ -303,3 +303,14 @@ describe("Escape and the job detail", () => {
     assert.match(main, /state\.currentView === "jobs" && state\.jobDetailId/);
   });
 });
+
+describe("the collection card under the pointer", () => {
+  it("keeps the footer's divider apart from the lifted surface in both screens", async () => {
+    const { readFile } = await import("node:fs/promises");
+    const view = await readFile(new URL("../admin/js/views/collections.js", import.meta.url), "utf8");
+    const css = await readFile(new URL("../admin/admin.css", import.meta.url), "utf8");
+    // The dark hover surface is #1e293b, the colour the slate-100 divider has there: the line vanished.
+    assert.match(view, /border-slate-100 pt-4 group-hover:border-slate-200/);
+    assert.match(css, /\.group:hover \.group-hover\\:border-slate-200 \{\s*border-color: #334155;/);
+  });
+});
