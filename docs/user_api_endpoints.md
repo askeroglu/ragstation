@@ -222,7 +222,7 @@ The OpenAPI description of this server's own API, as `application/yaml`. It is t
 
 It is public, like `GET /`, `GET /health` and `GET /ready`: no access key and no admin session, whatever the *Public API needs an access key* setting says; the file discloses nothing the public repository does not. It is not rate limited and leaves no audit-log row, as those three do not. Like them it sends no CORS headers, so a page on another origin reads it through its own origin rather than straight from the server.
 
-The file ships with the code, so its absence means a broken deployment; the route then answers `500 INTERNAL_ERROR` rather than an empty `200`.
+The file ships with the code, so its absence means a broken deployment; the route then answers `500 INTERNAL_ERROR`, without naming a path of the machine.
 
 ## Public Collection DTO
 

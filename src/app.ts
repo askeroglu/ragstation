@@ -4,7 +4,7 @@ import express, { type Express } from "express";
 import type { CollectionRegistry, RequestContext, SystemOperationsAggregateSummary } from "./collections/types.js";
 import { resolveReadableCollection } from "./collections/resolveReadableCollection.js";
 import { config, type ResolvedConfig } from "./config.js";
-import { errorHandler, notFoundHandler, sendErrorResponse } from "./http/errors.js";
+import { errorHandler, HttpError, notFoundHandler, sendErrorResponse } from "./http/errors.js";
 import { createRequestContext } from "./http/requestContext.js";
 import { createRagAccessMiddleware } from "./http/ragAccess.js";
 import { createRateLimitMiddleware, createInMemoryRequestRateLimiter, rateLimitSettingsOf, type RequestRateLimiter } from "./http/rateLimit.js";
@@ -735,8 +735,9 @@ app.get("/openapi.yaml", async (_req, res, next) => {
   try {
     const spec = await fs.readFile(path.join(APP_ROOT, "docs", "openapi.yaml"), "utf8");
     res.type("application/yaml").send(spec);
-  } catch (error) {
-    next(error);
+  } catch {
+    // The route is public: the file system's own message would name a path of this machine.
+    next(new HttpError(500, "INTERNAL_ERROR", "The API description (docs/openapi.yaml) could not be read; this installation is incomplete."));
   }
 });
 
