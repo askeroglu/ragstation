@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { ResolvedConfig } from "../config.js";
+import { collectionSearchSettings, searchCollection } from "../collections/searchCollection.js";
 import type { CollectionRegistry, RagCollection } from "../collections/types.js";
 import { activeEmbeddingTarget } from "../embeddings/index.js";
 import { resolveEmbeddingTarget } from "../embeddings/services.js";
@@ -7,6 +8,7 @@ import { HttpError } from "../http/errors.js";
 import type { RequestContext } from "../http/requestContext.js";
 import type { KeywordIndex } from "../keywordIndex/store.js";
 import { RagQueryError, retrieveSources, vectorStoreErrorToRagQueryError, type RetrievalResult } from "../rag.js";
+import { DEFAULT_RERANK_CANDIDATES } from "../reranking/models.js";
 import type { VectorStoreAdapter } from "../vectorStores/types.js";
 import { erroredQuestionResult, measureQuestion, summarizeResults } from "./measure.js";
 import { effectiveSearchSettings } from "./overrides.js";
@@ -155,12 +157,29 @@ async function executeEvalRun(
       target: activeEmbeddingTarget(indexed),
     });
     const settings = effectiveSearchSettings(collection, input.overrides ?? {});
-    // The measurement searches deeper than the settings show and without the distance threshold: hit@1/hit@5/MRR
-    // are properties of the ordering (so two runs compare like with like, whatever their k), and the threshold is
-    // applied analytically in measureQuestion — measured inside the search, hitWithinThreshold could only restate
-    // "something came back", and a correct rejection would be "nothing came back". Everything else — the hybrid
-    // weight, the reranker, MMR — goes in exactly as the settings say, so the pipeline measured is the deployed one.
-    const measureK = Math.max(EVAL_MEASURE_DEPTH, settings.retrievalK);
+    // Two searches per question. The measured one goes deeper than the settings show and has no distance
+    // threshold: hit@1/hit@5/MRR are properties of the ordering (so two runs compare like with like, whatever
+    // their k), and hitWithinThreshold is applied in measureQuestion — measured inside the search it could only
+    // restate "something came back". The live one is the search /retrieve makes with the run's settings, and
+    // hitVisible and correctlyRejected are read from it: a live search applies the threshold before MMR and the
+    // reranker and sizes its candidate pools by k, which no arithmetic on the deep ordering reproduces.
+    // With a reranker the measured depth is its pool, as a live search sizes it: a deeper k would widen the pool
+    // and hide what rerankCandidates does. A pool holds at least 5, so hit@5 stays hit@5.
+    const measureK = settings.rerankModel
+      ? Math.max(settings.rerankCandidates ?? DEFAULT_RERANK_CANDIDATES, settings.retrievalK)
+      : Math.max(EVAL_MEASURE_DEPTH, settings.retrievalK);
+    // Neighbouring passages add context around the passages found and never change them.
+    const searched: RagCollection = { ...indexed, ...settings, rerankModel: settings.rerankModel ?? undefined,
+      rerankCandidates: settings.rerankCandidates ?? undefined, rerankMinScore: settings.rerankMinScore ?? undefined, neighbourPassages: false };
+    const passagesOf = (search: RetrievalResult) => {
+      assertRequestedStepsRan(search);
+      return search.sources.flatMap((source) =>
+        source.sourcePath === undefined || source.distanceScore === undefined
+          ? []
+          : [{ sourcePath: source.sourcePath, content: source.content, distance: source.distanceScore }],
+      );
+    };
+    const retrieve = deps.retrieve ?? retrieveSources;
     const results: EvalQuestionResult[] = [];
     let consecutiveErrors = 0;
     for (const question of run.questions) {
@@ -168,9 +187,8 @@ async function executeEvalRun(
       if ((await readCollection())?.activePhysicalCollection !== indexed.activePhysicalCollection) {
         throw new EvalRunFailure("The collection was re-indexed while the run was going. Start the run again.");
       }
-      const startedAt = Date.now();
       try {
-        const search = await (deps.retrieve ?? retrieveSources)(question.question, {
+        const measured = passagesOf(await retrieve(question.question, {
           collectionId: collection.id,
           collectionName: indexed.activePhysicalCollection,
           k: measureK,
@@ -179,31 +197,34 @@ async function executeEvalRun(
           embeddingModel: embedding.model,
           embeddingTarget: embedding,
           retrievalDistanceThreshold: Number.MAX_SAFE_INTEGER,
-          ...(settings.mmr ? { mmr: { lambda: settings.mmrLambda ?? undefined } } : {}),
-          ...(settings.rerankModel
-            ? { rerank: { model: settings.rerankModel, candidates: settings.rerankCandidates ?? undefined, minScore: settings.rerankMinScore ?? undefined } }
-            : {}),
-          ...(settings.hybridSearch ? { hybrid: { weight: settings.keywordWeight ?? null } } : {}),
+          ...collectionSearchSettings(searched),
           keywordIndex: deps.keywordIndex,
           vectorStoreAdapter: deps.vectorStoreAdapter,
           context,
           collectionVerified: true,
+        }));
+        const startedAt = Date.now();
+        const { result: live } = await searchCollection(question.question, {
+          collection: searched,
+          embedding,
+          runtimeConfig: deps.runtimeConfig,
+          context,
+          keywordIndex: deps.keywordIndex,
+          vectorStoreAdapter: deps.vectorStoreAdapter,
+          retrieve,
         });
-        assertRequestedStepsRan(search);
-        const passages = search.sources.flatMap((source) =>
-          source.sourcePath === undefined || source.distanceScore === undefined
-            ? []
-            : [{ sourcePath: source.sourcePath, content: source.content, distance: source.distanceScore }],
-        );
-        const elapsed = (search as { timings?: { totalMs?: number } }).timings?.totalMs ?? Date.now() - startedAt;
-        results.push(measureQuestion(question, passages, settings, Math.round(elapsed)));
+        const elapsed = (live as { timings?: { totalMs?: number } }).timings?.totalMs ?? Date.now() - startedAt;
+        results.push(measureQuestion(question, measured, passagesOf(live), settings.retrievalDistanceThreshold, Math.round(elapsed)));
         consecutiveErrors = 0;
       } catch (caught) {
+        // A step that cannot run (assertRequestedStepsRan) is not the question's fault: the run's numbers would
+        // stand for settings that were never measured, so the run fails.
+        if (caught instanceof EvalRunFailure) throw caught;
         // One question that cannot be searched is not a miss and never fails the run: it is recorded with its
         // error and left out of the shares. What fails the run is evidence the breakage is not the question's:
         // several in a row, or nothing measured at all (checked after the loop).
         const message = presentableError(caught, physicalCollection);
-        console.error(`[evaluation] run ${run.id}, question ${question.id}:`, message);
+        console.error(`[evaluation] run ${run.id}, question ${question.id}:`, caught);
         results.push(erroredQuestionResult(question, message));
         consecutiveErrors += 1;
         if (consecutiveErrors >= EVAL_CONSECUTIVE_ERROR_LIMIT) {

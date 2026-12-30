@@ -205,16 +205,27 @@ describe("evaluation end to end (docker vector store + built-in model + real ret
     });
     assert.equal(started.status, 201);
     const run = await runToDone(started.body.run.id);
-    const results = run.results as Array<{ passages: unknown[]; firstHitRank: number | null; hitVisible: boolean; error: string | null }>;
+    const results = run.results as Array<{ passages: unknown[]; firstHitRank: number | null; hitVisible: boolean; error: string | null; question: string; expectFile: string | null; expectContains: string | null }>;
     // The measurement searches deep whatever the override — k truncates what a live user would see (hitVisible),
     // never what is measured, so two runs compare like with like.
     assert.ok(results.some((r) => r.passages.length > 1), "measured deep even with k=1: the depth is the evaluation's, not the setting's");
     assert.equal((run.overrides as { retrievalK?: number }).retrievalK, 1, "the run records the override");
     assert.equal(run.settings?.retrievalK, 1, "and the effective settings snapshot carries it");
-    for (const result of results.filter((r) => r.error === null && r.firstHitRank !== null)) {
-      if (result.firstHitRank !== 1) {
-        assert.equal(result.hitVisible, false, `k=1: a hit at rank ${result.firstHitRank} is measured but never visible`);
-      }
+    // hitVisible is the live search's: the one passage a direct search with k=1 and the threshold returns.
+    const embedding = defaultEmbeddingTarget();
+    for (const result of results.filter((r) => r.error === null && r.expectFile !== null)) {
+      const direct = await retrieveSources(result.question, {
+        collectionName: physical,
+        k: 1,
+        runtimeConfig,
+        embeddingProvider: embedding.provider,
+        embeddingModel: embedding.model,
+        retrievalDistanceThreshold: 1.2,
+        hybrid: { weight: null },
+        keywordIndex,
+      });
+      const visible = direct.sources.some((source) => source.sourcePath?.endsWith(result.expectFile!) && source.content.includes(result.expectContains!));
+      assert.equal(result.hitVisible, visible, result.question);
     }
     assert.equal(typeof run.summary?.hitVisible, "number");
   });

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { NextFunction, Request, RequestHandler, Response, Router } from "express";
 import { z } from "zod";
 import type { CollectionRegistry, RagCollection } from "../collections/types.js";
@@ -114,15 +115,14 @@ async function expectFileWarnings(
     for (const [index, question] of questions.entries()) {
       if (question.expectFile === null) continue;
       const matches = files.filter((file) => matchesExpectedFile(file.name, question.expectFile!));
-      if (matches.length === 0) {
-        warnings.push({ questionIndex: index, expectFile: question.expectFile, reason: "no_matching_document" });
-      } else if (matches.length > 1) {
-        warnings.push({ questionIndex: index, expectFile: question.expectFile, reason: "ambiguous_match" });
-      } else if (hidden.has(matches[0].name)) {
-        warnings.push({ questionIndex: index, expectFile: question.expectFile, reason: "document_out_of_search" });
-      } else if (matches[0].supported === false) {
-        warnings.push({ questionIndex: index, expectFile: question.expectFile, reason: "document_not_supported" });
-      }
+      // Only a document that search can return makes a name ambiguous.
+      const searchable = matches.filter((file) => file.supported && !hidden.has(file.name));
+      const reason = matches.length === 0 ? "no_matching_document"
+        : searchable.length > 1 ? "ambiguous_match"
+        : searchable.length === 1 ? null
+        : matches.some((file) => hidden.has(file.name)) ? "document_out_of_search"
+        : "document_not_supported";
+      if (reason) warnings.push({ questionIndex: index, expectFile: question.expectFile, reason });
     }
     return warnings;
   } catch {
@@ -197,8 +197,8 @@ export function registerEvaluationRoutes(
       // The questions the set is replaced with: their order is the array order. Ids the client sent are kept
       // (that is the point of sending them: a run snapshot keeps the id, so the same question can be followed
       // across runs); a question without one is new and gets a generated id.
-      const questions: EvalQuestion[] = input.questions.map((question, index) => ({
-        id: question.id ?? `${collection.id}-${Date.now().toString(36)}-${index}`,
+      const questions: EvalQuestion[] = input.questions.map((question) => ({
+        id: question.id ?? randomUUID(),
         question: question.question,
         expectFile: question.expectFile,
         expectContains: question.expectContains,
@@ -272,7 +272,9 @@ export function registerEvaluationRoutes(
       // measured stays unwritten — a cancelled run has no results, its progress says where it was stopped.
       const cancelled = await deps.registry.cancelEvalRun({ tenantId: context(res).tenantId, collectionId: collection.id, runId: run.id });
       if (!cancelled) {
-        throw new HttpError(409, "EVALUATION_RUN_NOT_ACTIVE", `The evaluation run is ${run.status}, not running; only a running run can be cancelled.`);
+        // Read again: it may have ended between the read above and the cancel.
+        const status = (await deps.registry.getEvalRun(context(res), collection.id, run.id))?.status ?? run.status;
+        throw new HttpError(409, "EVALUATION_RUN_NOT_ACTIVE", `The evaluation run is ${status}, not running; only a running run can be cancelled.`);
       }
       res.locals.auditDetails = { evaluationRunId: run.id };
       res.setHeader("Cache-Control", "no-store");

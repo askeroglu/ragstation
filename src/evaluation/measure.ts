@@ -28,27 +28,22 @@ export function isHit(passage: { sourcePath: string; content: string }, question
 }
 
 /**
- * Measures one question's passages into the per-question result. The run searches unfiltered (no distance
- * threshold) and deep (EVAL_MEASURE_DEPTH), so the measurement sees what a live search's filter would have
- * hidden: hitWithinThreshold and correctlyRejected are computed here, analytically, and vary with the run's
- * threshold — measured inside the search they could only ever restate "something came back". hitVisible applies
- * the run's threshold and k the way a live search would: the passages within the threshold, truncated to k,
- * hold a hit. The ordering itself is never re-sorted, so firstHitRank is a pure ranking measure that two runs
- * compare like with like, whatever their k.
+ * Measures one question into the per-question result, from two searches. `measured` is deep and has no distance
+ * threshold: it gives the ordering (firstHitRank, never re-sorted, so two runs compare like with like whatever
+ * their k), the best distance and hitWithinThreshold, applied here so that it varies with the threshold. `live`
+ * is what a search with the run's settings answers: hitVisible and correctlyRejected are read from it.
  */
 export function measureQuestion(
   question: EvalQuestion,
-  passages: Array<{ sourcePath: string; content: string; distance: number }>,
-  settings: { retrievalK: number; retrievalDistanceThreshold: number },
+  measured: Array<{ sourcePath: string; content: string; distance: number }>,
+  live: Array<{ sourcePath: string; content: string; distance: number }>,
+  distanceThreshold: number,
   searchMs: number,
 ): EvalQuestionResult {
-  const flags = passages.map((p) => ({ sourcePath: p.sourcePath, distance: p.distance, hit: isHit(p, question) }));
+  const flags = measured.map((p) => ({ sourcePath: p.sourcePath, distance: p.distance, hit: isHit(p, question) }));
   const firstHit = flags.find((p) => p.hit);
   const firstHitRank = firstHit ? flags.indexOf(firstHit) + 1 : null;
   const bestDistance = flags.length > 0 ? Math.min(...flags.map((p) => p.distance)) : null;
-  const hitWithin = flags.some((p) => p.hit && p.distance <= settings.retrievalDistanceThreshold);
-  // What a live search answers: only the passages within the threshold, and of them only the first k.
-  const visible = flags.filter((p) => p.distance <= settings.retrievalDistanceThreshold).slice(0, settings.retrievalK);
   return {
     id: question.id,
     question: question.question,
@@ -56,10 +51,10 @@ export function measureQuestion(
     expectContains: question.expectContains,
     firstHitRank,
     bestDistance,
-    hitWithinThreshold: hitWithin,
-    hitVisible: visible.some((p) => p.hit),
-    correctlyRejected: question.expectFile === null ? visible.length === 0 : null,
-    passages: flags.map(({ sourcePath, distance, hit }) => ({ sourcePath, distance, hit })),
+    hitWithinThreshold: flags.some((p) => p.hit && p.distance <= distanceThreshold),
+    hitVisible: live.some((p) => isHit(p, question)),
+    correctlyRejected: question.expectFile === null ? live.length === 0 : null,
+    passages: flags,
     searchMs,
     error: null,
   };

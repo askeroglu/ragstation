@@ -11,6 +11,8 @@ import { DEFAULT_BUILTIN_EMBEDDING_MODEL } from "../src/embeddings/models.js";
 import { createAdminAuthService } from "../src/http/adminAuth.js";
 import type { RequestContext } from "../src/http/requestContext.js";
 import type { IndexJobRunner } from "../src/indexing/jobRunner.js";
+import { searchCollection } from "../src/collections/searchCollection.js";
+import { DEFAULT_BUILTIN_RERANK_MODEL } from "../src/reranking/models.js";
 import { VectorStoreUnreachableError } from "../src/vectorStores/types.js";
 import { makeTestRuntimeConfig, writeCollectionFiles } from "./helpers/collections.js";
 import { openTestAdminAuth } from "./helpers/testAdminAuth.js";
@@ -144,7 +146,7 @@ describe("the evaluation API", () => {
   let baseUrl = "";
   /** What the injected retrieve saw, call by call. */
   let retrieveCalls: Array<{ question: string; options: Record<string, unknown> }> = [];
-  let retrieveAnswer: (question: string) => { sources: Array<{ content: string; sourcePath: string; distanceScore: number }> };
+  let retrieveAnswer: (question: string, options: { k?: number; retrievalDistanceThreshold?: number }) => { sources: Array<{ content: string; sourcePath: string; distanceScore: number }> };
 
   afterEach(async () => {
     if (server) {
@@ -183,7 +185,7 @@ describe("the evaluation API", () => {
         enqueue,
         retrieve: async (question, options) => {
           retrieveCalls.push({ question, options: options as Record<string, unknown> });
-          return retrieveAnswer(question) as never;
+          return retrieveAnswer(question, options as { k?: number; retrievalDistanceThreshold?: number }) as never;
         },
       },
       healthChecks: {
@@ -289,7 +291,7 @@ describe("the evaluation API", () => {
 
     // The fake retrieval: the agreement question hits at rank 2; the no-answer question's best passage stays
     // beyond the collection's distance threshold of 1 — the correct rejection.
-    retrieveAnswer = (question) => {
+    retrieveAnswer = (question, { retrievalDistanceThreshold }) => {
       if (question.includes("agreement")) {
         return {
           sources: [
@@ -298,7 +300,8 @@ describe("the evaluation API", () => {
           ],
         };
       }
-      return { sources: [{ content: "unrelated", sourcePath: "other.md", distanceScore: 1.5 }] };
+      // As retrieveSources does: nothing beyond the threshold comes back.
+      return { sources: [{ content: "unrelated", sourcePath: "other.md", distanceScore: 1.5 }].filter((s) => s.distanceScore <= retrievalDistanceThreshold!) };
     };
 
     const started = await call("POST", `/v1/admin/collections/${collection.id}/evaluation/runs`, {
@@ -389,12 +392,12 @@ describe("the evaluation API", () => {
 
   it("a run stops when its collection is deleted", async () => {
     await runWhile((reg, collection) => reg.deleteCollection(tenantA, collection.id));
-    assert.equal(retrieveCalls.length, 1, "the second question is not searched");
+    assert.equal(retrieveCalls.length, 2, "the two searches of the question in flight; the second question is not searched");
   });
 
   it("a run stops when it is interrupted (shutdown), and stays interrupted", async () => {
     const { reg, collection, runId } = await runWhile((reg) => reg.interruptRunningEvalRuns());
-    assert.equal(retrieveCalls.length, 1);
+    assert.equal(retrieveCalls.length, 2, "the two searches of the question in flight");
     assert.equal((await reg.getEvalRun(tenantA, collection.id, runId))?.status, "interrupted");
     // Also when the search in flight ends the run: it cannot turn an interrupted run into a finished one.
     await reg.finishEvalRun({ id: runId, status: "failed", error: "model closed" });
@@ -404,7 +407,7 @@ describe("the evaluation API", () => {
   it("a run fails when the collection's index is swapped while it goes", async () => {
     const { reg, collection, runId } = await runWhile((reg, collection) =>
       reg.updateCollection(tenantA, collection.id, { activePhysicalCollection: "phys_docs_v2" }));
-    assert.equal(retrieveCalls.length, 1);
+    assert.equal(retrieveCalls.length, 2);
     const run = await reg.getEvalRun(tenantA, collection.id, runId);
     assert.equal(run?.status, "failed");
     assert.match(run?.error ?? "", /re-indexed/);
@@ -531,7 +534,7 @@ describe("the evaluation API", () => {
       const poll = await call("GET", `/v1/admin/collections/${collection.id}/evaluation/runs/${started.body.run.id}`, { headers: tenantHeaders });
       return poll.body.run.status === "done" || poll.body.run.status === "failed";
     }, "evaluation run finishes", 30_000, 100);
-    assert.equal(retrieveCalls.length, 1);
+    assert.equal(retrieveCalls.length, 2, "the measured search and the live one");
     const options = retrieveCalls[0].options as {
       k?: number; mmr?: { lambda?: number }; rerank?: unknown; collectionName?: string; retrievalDistanceThreshold?: number;
     };
@@ -542,6 +545,10 @@ describe("the evaluation API", () => {
     assert.equal(options.mmr?.lambda, 0.8);
     assert.equal(options.rerank, undefined, "rerankModel null in overrides = no rerank object even when the collection had none");
     assert.equal(options.collectionName, "phys_docs", "searches the active physical collection");
+    const live = retrieveCalls[1].options as typeof options;
+    assert.equal(live.k, 9, "the live search asks for the run's k");
+    assert.equal(live.retrievalDistanceThreshold, 1, "inside the run's threshold");
+    assert.equal(live.mmr?.lambda, 0.8);
 
     // The run records what it searched with: the collection's own settings with the overrides over them, so two
     // runs can be compared without guessing what the collection looked like back then.
@@ -682,7 +689,8 @@ describe("the evaluation API", () => {
     const run = await reg.getEvalRun(tenantA, collection.id, runId);
     assert.equal(run?.status, "cancelled", "finishEvalRun cannot overwrite a cancel");
     assert.equal(run?.results, null, "a cancelled run keeps no half-results");
-    assert.equal(retrieveCalls.length, 1, "the second question was never searched");
+    assert.equal(run?.progressDone, 0, "progress stays where the run was stopped");
+    assert.equal(retrieveCalls.length, 2, "the question in flight ends its two searches; the second question is never searched");
 
     // What is not running cannot be cancelled; what is cancelled can be deleted.
     const again = await call("POST", `${runsUrl}/${runId}/cancel`, { headers: tenantHeaders });
@@ -702,11 +710,11 @@ describe("the evaluation API", () => {
       headers: tenantHeaders,
     });
     // The hit is rank 2 within the threshold; the run overrides k to 1, so a live search would not show it.
-    retrieveAnswer = () => ({
+    retrieveAnswer = (_question, { k }) => ({
       sources: [
         { content: "noise", sourcePath: "other.md", distanceScore: 0.4 },
         { content: "The agreement ends on 31 December 2026.", sourcePath: "agreement.md", distanceScore: 0.5 },
-      ],
+      ].slice(0, k),
     });
     const started = await call("POST", `/v1/admin/collections/${collection.id}/evaluation/runs`, {
       body: { overrides: { retrievalK: 1 } },
@@ -723,6 +731,123 @@ describe("the evaluation API", () => {
     assert.equal(result.hitVisible, false, "but k=1 truncates it: a live user never sees it");
     assert.equal(poll.body.run.summary.hitVisible, 0);
     assert.equal(poll.body.run.summary.hitAt5, 1, "hit@5 measures the ordering, not the truncation");
+  });
+
+  it("the live half of a question is the search /retrieve makes with the same settings", async () => {
+    const { registry: reg } = await start();
+    const seeded = await seedReadyCollection(reg);
+    await reg.updateCollection(tenantA, seeded.id, {
+      hybridSearch: true, keywordWeight: 0.7, mmr: true, mmrLambda: 0.3, rerankModel: DEFAULT_BUILTIN_RERANK_MODEL,
+      rerankCandidates: 6, rerankMinScore: 0.2, retrievalK: 3, neighbourPassages: true,
+    });
+    const collection = (await reg.getVisibleCollection(tenantA, seeded.id))!;
+    await call("PUT", `/v1/admin/collections/${collection.id}/evaluation/questions`, { body: { questions: [QUESTIONS[0]] }, headers: tenantHeaders });
+    retrieveAnswer = () => ({ sources: [] });
+    await call("POST", `/v1/admin/collections/${collection.id}/evaluation/runs`, { headers: tenantHeaders });
+    await Promise.all(runsEnded);
+
+    const embedding = { provider: "builtin" as const, model: DEFAULT_BUILTIN_EMBEDDING_MODEL };
+    let asRetrieve: Record<string, unknown> = {};
+    await searchCollection(QUESTIONS[0].question, {
+      collection, embedding, runtimeConfig: config, context: tenantA,
+      retrieve: async (_question, options) => { asRetrieve = options as Record<string, unknown>; return { sources: [] } as never; },
+    });
+    const [measured, live] = retrieveCalls.map((entry) => entry.options);
+    for (const key of ["k", "retrievalDistanceThreshold", "mmr", "rerank", "hybrid", "collectionName"]) {
+      assert.deepEqual(live[key], asRetrieve[key], key);
+    }
+    // Ranked in a pool of the size a live search reranks: a depth of 10 would hide what rerankCandidates does.
+    assert.equal(measured.k, 6);
+    assert.deepEqual(measured.rerank, asRetrieve.rerank);
+  });
+
+  it("a step that cannot run for one question fails the run, never just that question", async () => {
+    const { registry: reg } = await start();
+    const collection = await seedReadyCollection(reg);
+    await call("PUT", `/v1/admin/collections/${collection.id}/evaluation/questions`, { body: { questions: QUESTIONS }, headers: tenantHeaders });
+    retrieveAnswer = () => (retrieveCalls.length === 1
+      ? { sources: [], rerank: { model: "m", applied: false, reason: "timeout", candidates: 1 } }
+      : { sources: [] }) as never;
+    const started = await call("POST", `/v1/admin/collections/${collection.id}/evaluation/runs`, { headers: tenantHeaders });
+    await Promise.all(runsEnded);
+    const run = await reg.getEvalRun(tenantA, collection.id, started.body.run.id);
+    assert.equal(run?.status, "failed");
+    assert.match(run?.error ?? "", /reranker did not run/);
+  });
+
+  it("the server log gets the cause of a question's internal error", async (t) => {
+    const logged = t.mock.method(console, "error", () => {});
+    await runWhile(async () => { throw new Error("SQLITE_ERROR: boom"); });
+    assert.ok(logged.mock.calls.some((entry) => entry.arguments.some((value) => String(value).includes("SQLITE_ERROR: boom"))));
+  });
+
+  it("the run list carries each run's settings", async () => {
+    const { registry: reg } = await start();
+    const collection = await seedReadyCollection(reg);
+    await call("PUT", `/v1/admin/collections/${collection.id}/evaluation/questions`, { body: { questions: [QUESTIONS[0]] }, headers: tenantHeaders });
+    retrieveAnswer = () => ({ sources: [] });
+    const url = `/v1/admin/collections/${collection.id}/evaluation/runs`;
+    await call("POST", url, { headers: tenantHeaders });
+    await Promise.all(runsEnded);
+    assert.equal((await call("GET", url, { headers: tenantHeaders })).body.runs[0].settings?.retrievalK, collection.retrievalK);
+  });
+
+  it("a run that ends while it is being cancelled is answered with what it became", async () => {
+    const { registry: reg } = await start();
+    const collection = await seedReadyCollection(reg);
+    await call("PUT", `/v1/admin/collections/${collection.id}/evaluation/questions`, { body: { questions: [QUESTIONS[0]] }, headers: tenantHeaders });
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    retrieveAnswer = () => gate.then(() => ({ sources: [] })) as never;
+    const url = `/v1/admin/collections/${collection.id}/evaluation/runs`;
+    const started = await call("POST", url, { headers: tenantHeaders });
+    const cancel = reg.cancelEvalRun.bind(reg);
+    reg.cancelEvalRun = async (input) => {
+      release();
+      await Promise.all(runsEnded);
+      return cancel(input);
+    };
+    const answer = await call("POST", `${url}/${started.body.run.id}/cancel`, { headers: tenantHeaders });
+    assert.equal(answer.status, 409);
+    assert.match((answer.body as { message: string }).message, /is done, not running/);
+  });
+
+  it("warnings count only documents search can return as ambiguous, and a long collection name keeps ids sendable", async () => {
+    const made = await makeTestRuntimeConfig();
+    const { registry: reg, onCleanup } = await start({ runtimeConfig: made.runtimeConfig });
+    onCleanup(made.cleanup);
+    const collection = await reg.createCollection(tenantA, builtinCollection("very long name ".repeat(14).trim()));
+    await writeCollectionFiles(made.runtimeConfig, collection.id, { "report.md": "x" });
+    const fs = await import("node:fs/promises");
+    const pathMod = await import("node:path");
+    const { collectionFolder } = await import("../src/documents/collectionFiles.js");
+    const sub = pathMod.join(collectionFolder(made.runtimeConfig, collection.id), "old");
+    await fs.mkdir(sub, { recursive: true });
+    await fs.writeFile(pathMod.join(sub, "report.md"), "x");
+    await reg.hideDocument({ tenantId: tenantA.tenantId, collectionId: collection.id, fileName: "old/report.md", hiddenBy: "admin" });
+
+    const url = `/v1/admin/collections/${collection.id}/evaluation/questions`;
+    const put = await call("PUT", url, { body: { questions: [{ question: "q?", expectFile: "report.md", expectContains: null }] }, headers: tenantHeaders });
+    assert.deepEqual(put.body.warnings, []);
+    const again = await call("PUT", url, { body: { questions: put.body.questions }, headers: tenantHeaders });
+    assert.equal(again.status, 200, "what GET returns can be sent back");
+  });
+
+  it("a run stored before the measurement changed reads in today's shape", async () => {
+    const { registry: reg } = await start();
+    const collection = await seedReadyCollection(reg);
+    await reg.createEvalRun({
+      id: "old", collectionId: collection.id, tenantId: tenantA.tenantId, status: "done", overrides: null, settings: null,
+      questions: [], progressDone: 1, progressTotal: 1,
+      summary: { questionCount: 1, answerableCount: 1, hitAt1: 1, hitAt5: 1, mrr: 1, hitWithinThreshold: 1, noAnswerCount: 0, correctlyRejected: null, meanSearchMs: 1 } as never,
+      results: [{ id: "q1", question: "Q?", expectFile: "a.md", expectContains: null, firstHitRank: 1, bestDistance: 0.2, hitWithinThreshold: true, correctlyRejected: null, passages: [], searchMs: 1 } as never],
+      error: null, startedAt: new Date().toISOString(), finishedAt: new Date().toISOString(),
+    });
+    const { run } = (await call("GET", `/v1/admin/collections/${collection.id}/evaluation/runs/old`, { headers: tenantHeaders })).body;
+    assert.equal(run.summary.hitVisible, 1);
+    assert.equal(run.summary.errorCount, 0);
+    assert.equal(run.results[0].hitVisible, true);
+    assert.equal(run.results[0].error, null);
   });
 
   it("roles and action tokens: a viewer reads but never writes; an operator writes with a token", async () => {

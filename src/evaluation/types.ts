@@ -19,9 +19,8 @@ export const MAX_EVAL_RUNS_KEPT = 50;
  * How deep a run searches every question, whatever the collection's k: the ranking metrics (hit@1, hit@5, MRR)
  * are properties of the ordering, not of how much of it one collection happens to show, so they are measured at
  * one depth and two runs compare like with like — with k under 5 an honest hit@5 is impossible otherwise. A run
- * whose effective k is deeper searches deeper instead, so its visibility check (hitVisible) never truncates early.
- * The cost is a documented approximation: with MMR on and no reranker the candidate pool depends on k in a live
- * search, so a measured ordering can differ slightly from what a live search with a smaller k returns.
+ * whose effective k is deeper searches to its k. With a reranker the depth is its candidate pool instead. What a
+ * live search shows (hitVisible) is not derived from this search: the runner makes the live search too.
  */
 export const EVAL_MEASURE_DEPTH = 10;
 
@@ -106,7 +105,7 @@ export type EvalQuestionResult = {
   /** Milliseconds the search took (timings.totalMs of the retrieval); 0 for a question whose search failed. */
   searchMs: number;
   /**
-   * Why this question could not be searched (embedding service down, store timeout, a step that did not run);
+   * Why this question could not be searched (embedding service down, store timeout);
    * null when it was measured. An errored question is not a miss — it is excluded from the hit-rate shares and
    * counted in the summary's errorCount instead.
    */

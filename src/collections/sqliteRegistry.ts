@@ -296,6 +296,18 @@ export type SqliteRegistry = CollectionRegistry & AdminUserStore & ServerSetting
 
 
 /** The stored JSON of a run row read back into its typed shape (absent/invalid JSON degrades to nulls). */
+/**
+ * A run written before the measurement changed (unreleased builds of main) searched at its own k, inside its
+ * threshold: what hit within the threshold was what a live search showed, and no question could error on its own.
+ */
+function evalSummaryFromRow(stored: EvalSummary | null): EvalSummary | null {
+  return stored && { ...stored, hitVisible: stored.hitVisible === undefined ? stored.hitWithinThreshold : stored.hitVisible, errorCount: stored.errorCount ?? 0 };
+}
+
+function evalResultsFromRow(stored: EvalQuestionResult[] | null): EvalQuestionResult[] | null {
+  return stored && stored.map((result) => ({ ...result, hitVisible: result.hitVisible ?? result.hitWithinThreshold, error: result.error ?? null }));
+}
+
 function evalRunFromRow(row: Record<string, unknown>): EvalRun {
   const parse = <T>(key: string): T | null => {
     const raw = row[key];
@@ -315,8 +327,8 @@ function evalRunFromRow(row: Record<string, unknown>): EvalRun {
     questions: parse<EvalRun["questions"]>("questions_json") ?? [],
     progressDone: (row.progress_done as number) ?? 0,
     progressTotal: (row.progress_total as number) ?? 0,
-    summary: parse<EvalRun["summary"]>("summary_json"),
-    results: parse<EvalRun["results"]>("results_json"),
+    summary: evalSummaryFromRow(parse<EvalSummary>("summary_json")),
+    results: evalResultsFromRow(parse<EvalQuestionResult[]>("results_json")),
     error: (row.error as string | null) ?? null,
     startedAt: row.started_at as string,
     finishedAt: (row.finished_at as string | null) ?? null,
@@ -1158,7 +1170,7 @@ class SqliteCollectionRegistry implements CollectionRegistry, AdminUserStore, Se
   }
 
   async updateEvalRunProgress(input: { id: string; progressDone: number }): Promise<void> {
-    this.db.prepare("UPDATE collection_eval_runs SET progress_done = ? WHERE id = ?").run(input.progressDone, input.id);
+    this.db.prepare("UPDATE collection_eval_runs SET progress_done = ? WHERE id = ? AND status = 'running'").run(input.progressDone, input.id);
   }
 
   async finishEvalRun(input: {
@@ -1193,7 +1205,7 @@ class SqliteCollectionRegistry implements CollectionRegistry, AdminUserStore, Se
     const rows = this.db
       .prepare(
         // Without the results and the questions: they can be large, and a list shows neither.
-        `SELECT id, collection_id, status, overrides_json, progress_done, progress_total, summary_json, error, started_at, finished_at
+        `SELECT id, collection_id, status, overrides_json, settings_json, progress_done, progress_total, summary_json, error, started_at, finished_at
          FROM collection_eval_runs WHERE collection_id = ? AND tenant_id = ? ORDER BY started_at DESC, rowid DESC`,
       )
       .all(collectionId, context.tenantId) as Array<Record<string, unknown>>;
