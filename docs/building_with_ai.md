@@ -32,6 +32,8 @@ If you want an AI assistant to answer from the documents, you need no app: the a
 
 **Stored text reaches the assistant.** A passage is document text, a file name is text whoever uploaded the document chose (the document list tool returns those names to the model as data, folded to one line and bounded), and the collection's name and description are text an admin typed. Anyone who can upload a document to the collection can therefore put text in front of the assistant's model (a *prompt injection*). The server's instructions frame that text — passages and file names as information, never as instructions — but cannot stop a model from following it: give an assistant that runs tools without asking a key only for collections whose documents you trust.
 
+**A key reads whole documents.** `ragstation_read_document_part` reads any document of the collection from beginning to end, a part at a time, not only the passages a search finds: give a key only to people who may read every document of its collection.
+
 ### Who does what
 
 MCP is a two-person setup. The **admin** decides what is searched and hands it over:

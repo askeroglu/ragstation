@@ -352,7 +352,7 @@ export function storedUnderAnotherRoot(stored: string, file: SearchFile, collect
  * stored path fits the named document and a longer one of the collection at once, and only the list says which of
  * them the chunks belong to. Then the path is left out rather than answered for the shorter name.
  */
-function storedAsAnotherDocument(stored: string, document: SearchFile, scope: Pick<SearchFileScope, "folder" | "listed">): boolean {
+export function storedAsAnotherDocument(stored: string, document: SearchFile, scope: Pick<SearchFileScope, "folder" | "listed">): boolean {
   return scope.listed.some((name) => name !== document.name
     && storedUnderAnotherRoot(stored, { name, sourcePath: path.join(scope.folder, name) }, scope.folder));
 }

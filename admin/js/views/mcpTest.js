@@ -235,13 +235,15 @@ function renderPlainControl(box, field) {
  * for anything else).
  */
 function renderPassageControl(box, field) {
+    // A passage id is chosen for one tool: the read-around's anchor is not a place for the part read to go on from.
+    const key = passageValueKey(currentTool(), field);
     const input = createEl("input", `${FIELD_CLASS} font-mono`);
     input.type = "text";
     input.id = fieldId(field);
     input.autocomplete = "off";
-    input.value = mcp.values[field.name] === undefined || mcp.values[field.name] === null ? "" : String(mcp.values[field.name]);
+    input.value = mcp.values[key] === undefined || mcp.values[key] === null ? "" : String(mcp.values[key]);
     input.addEventListener("input", () => {
-        mcp.values[field.name] = input.value;
+        mcp.values[key] = input.value;
         renderPassageNote();
     });
     box.appendChild(input);
@@ -250,7 +252,7 @@ function renderPassageControl(box, field) {
     choice.id = `${fieldId(field)}-choice`;
     choice.addEventListener("change", () => {
         input.value = choice.value;
-        mcp.values[field.name] = choice.value;
+        mcp.values[key] = choice.value;
         renderPassageNote();
     });
     const choiceLabel = createEl("label", "mt-2 block text-xs font-medium text-slate-500 mb-1", "A passage of the last search (fills the field above)");
@@ -260,8 +262,22 @@ function renderPassageControl(box, field) {
 
     if (field.description) noteLine(box, field.description);
     const note = noteLine(box);
-    passageView = { field, input, choice, note };
+    passageView = { field, key, input, choice, note };
     renderPassageChoice();
+}
+
+/** Where a tool's passage id is held: under the tool's name too, unlike the other arguments. */
+function passageValueKey(tool, field) {
+    return `${tool.name} ${field.name}`;
+}
+
+/** What the fields of `tool` hold, by argument name. */
+function callValues(tool) {
+    const values = { ...mcp.values };
+    for (const field of mcpToolFields(tool)) {
+        if (field.control === "passage") values[field.name] = mcp.values[passageValueKey(tool, field)];
+    }
+    return values;
 }
 
 /** Fills the passage picker of the field on screen, from the passages of the last search. */
@@ -287,12 +303,12 @@ function renderPassageChoice() {
 /** One line under the passage id field: what it is for, and whether this value is one the last search returned. */
 function renderPassageNote() {
     if (!passageView) return;
-    const { field, note } = passageView;
-    const value = mcp.values[field.name] || "";
+    const { key, note } = passageView;
+    const value = mcp.values[key] || "";
     let text;
     if (String(value).trim() === "") {
         text = mcp.passages.length === 0
-            ? "Only the read-around tool takes it: run the search tool first, then pick one of its passages."
+            ? "Run the search tool first, then pick one of its passages. A continuationPassageId of a document-part read can be pasted here."
             : `Not set. ${mcp.passages.length} passage${mcp.passages.length === 1 ? "" : "s"} of the last search can be picked below.`;
     } else if (isPassageOfLastSearch(mcp.passages, value)) {
         text = "One of the passages of the last search.";
@@ -498,7 +514,7 @@ async function callTool() {
     if (!tool) return;
     try {
         setButtonLoading(elements.btnUseMcpCall, true, "Calling...");
-        const result = await rpc("tools/call", { name: tool.name, arguments: mcpToolArguments(tool, mcp.values) });
+        const result = await rpc("tools/call", { name: tool.name, arguments: mcpToolArguments(tool, callValues(tool)) });
         const passages = result?.structuredContent?.passages;
         // A search's passages are what the read-around can be pointed at, so they are kept from its answer alone.
         if (!result?.isError) rememberPassages(result);

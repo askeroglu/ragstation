@@ -132,7 +132,7 @@ describe("generated code samples", () => {
         `url: ${JSON.stringify("https://rag.example.com/v1/rag/mcp")}`,
         "transport: Streamable HTTP",
         `header: ${JSON.stringify(`Authorization: Bearer ${input.accessKey}`)}`,
-        `tools: ${JSON.stringify(MCP_TOOL_NAMES.list)}, ${JSON.stringify(MCP_TOOL_NAMES.documents)}, ${JSON.stringify(MCP_TOOL_NAMES.search)}, ${JSON.stringify(MCP_TOOL_NAMES.readAround)}`,
+        `tools: ${JSON.stringify(MCP_TOOL_NAMES.list)}, ${JSON.stringify(MCP_TOOL_NAMES.documents)}, ${JSON.stringify(MCP_TOOL_NAMES.search)}, ${JSON.stringify(MCP_TOOL_NAMES.readAround)}, ${JSON.stringify(MCP_TOOL_NAMES.readPart)}`,
       ], "one value per line, each of them a quoted value or a fixed word");
       // Every tool the server registers is named in both samples: they are what a client is set up from, so one
       // left out is one the assistant is never told about. The names are taken from MCP_TOOL_NAMES itself, so a
