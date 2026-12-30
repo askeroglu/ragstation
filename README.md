@@ -248,7 +248,7 @@ curl -X POST $BASE/v1/rag/collections/<collection-id>/retrieve \
   -H "Authorization: Bearer rsk_..." -H "content-type: application/json" -d '{"question": "What is in the handbook?"}'
 ```
 
-The same flow in Windows PowerShell is in [docs/http_workflows.md](docs/http_workflows.md) (uploads use `curl.exe`, because Windows PowerShell 5.1 cannot send files with `Invoke-RestMethod`).
+The same flow in Windows PowerShell is in [docs/http_workflows.md](docs/http_workflows.md) (uploads use `curl.exe`, because Windows PowerShell 5.1 cannot send files with `Invoke-RestMethod`). In Git Bash on Windows, upload files whose names have non-English letters with `/c/Windows/System32/curl.exe`: Git's own `curl` does not send such names as UTF-8, and the server refuses them.
 
 List the documents with `GET /v1/admin/collections/<collection-id>/files` and delete one with `DELETE /v1/admin/collections/<collection-id>/files/<file-name>` (URL-encode names with spaces); a deleted document is removed from the index at once. To keep a document but take it out of search — a superseded policy kept for the record — send `PATCH` on the same address with `{"includeInSearch": false}`; its chunks leave the index at once and index jobs skip it until `{"includeInSearch": true}` reads it back in. Deleting the collection deletes its documents too. Files are limited to 50 MB each by default (Settings > Uploads). Details of the sign-in and action tokens: [Level 6](#level-6--sign-in-users-and-settings) and [docs/http_workflows.md](docs/http_workflows.md).
 
