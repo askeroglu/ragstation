@@ -40,6 +40,29 @@ function formWith(files: Upload[]): FormData {
   return form;
 }
 
+/**
+ * A multipart body written by hand, so a file name can carry bytes that are not UTF-8 — what an older
+ * Windows tool sends in its code page. FormData always encodes names as UTF-8 and cannot do this.
+ */
+function rawMultipart(files: Array<{ nameBytes: Buffer; content: string }>): { body: Buffer; contentType: string } {
+  const boundary = "ragstation-test-boundary";
+  const parts: Buffer[] = [];
+  for (const file of files) {
+    parts.push(
+      Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="files"; filename="`),
+      file.nameBytes,
+      Buffer.from(`"\r\nContent-Type: application/octet-stream\r\n\r\n${file.content}\r\n`),
+    );
+  }
+  parts.push(Buffer.from(`--${boundary}--\r\n`));
+  return { body: Buffer.concat(parts), contentType: `multipart/form-data; boundary=${boundary}` };
+}
+
+/** "Sözleşme.pdf" in Windows-1254 (Turkish): ö is the single byte 0xF6 and ş is 0xFE, neither valid UTF-8. */
+const SOZLESME_CP1254 = Buffer.concat([Buffer.from("S"), Buffer.from([0xf6]), Buffer.from("zle"), Buffer.from([0xfe]), Buffer.from("me.pdf")]);
+/** The same name as the server reads it as UTF-8: every invalid byte becomes U+FFFD. */
+const SOZLESME_GARBLED = "S\uFFFDzle\uFFFDme.pdf";
+
 describe("collection files API", () => {
   let projectRoot: string;
   let runtimeConfig: ResolvedConfig;
@@ -396,9 +419,60 @@ describe("collection files API", () => {
     assert.equal(checkUploadName("../../etc/passwd.md").ok, false);
     assert.equal(checkUploadName("..\\secret.md").ok, false);
     assert.equal(checkUploadName("a<b>.md").ok, false);
+
+    // A name that was not sent as UTF-8 holds U+FFFD where its letters were; correct Turkish names pass.
+    const garbled = checkUploadName(SOZLESME_GARBLED);
+    assert.equal(garbled.ok, false);
+    assert.equal(!garbled.ok && garbled.code, "INVALID_FILE_NAME");
+    assert.deepEqual(checkUploadName("Sözleşme.pdf"), { ok: true, name: "Sözleşme.pdf" });
+    assert.deepEqual(checkUploadName("Çalışma Planı.docx"), { ok: true, name: "Çalışma Planı.docx" });
+    assert.deepEqual(checkUploadName("Sözleşme.pdf".normalize("NFD")), { ok: true, name: "Sözleşme.pdf" });
+    // Looking up a file already stored skips that one check, never the others.
+    assert.deepEqual(checkUploadName(SOZLESME_GARBLED, { existing: true }), { ok: true, name: SOZLESME_GARBLED });
+    assert.equal(checkUploadName("../x.md", { existing: true }).ok, false);
     const traversal = await fetch(`${baseUrl}/v1/admin/collections/${id}/files/${encodeURIComponent("../registry.sqlite")}`, { method: "DELETE" });
     assert.equal(traversal.status, 404);
     await stat(path.join(projectRoot, "data")); // still there
+  });
+
+  it("refuses a file name that did not arrive as UTF-8, over a real upload, and still deletes one stored before", async () => {
+    await start();
+    const id = await createCollection();
+    const folder = path.join(projectRoot, "data", "collections", id);
+    const rawUpload = (files: Array<{ nameBytes: Buffer; content: string }>) => {
+      const { body, contentType } = rawMultipart(files);
+      return fetch(`${baseUrl}/v1/admin/collections/${id}/files`, { method: "POST", headers: { "content-type": contentType }, body });
+    };
+
+    // The only file: nothing can be stored, so the whole request is refused and the reason is in details.rejected.
+    const alone = await rawUpload([{ nameBytes: SOZLESME_CP1254, content: "x" }]);
+    assert.equal(alone.status, 400);
+    const aloneBody = await alone.json() as any;
+    assert.equal(aloneBody.code, "UNSUPPORTED_FILE");
+    assert.deepEqual(aloneBody.details.rejected.map((file: any) => [file.name, file.code]), [[SOZLESME_GARBLED, "INVALID_FILE_NAME"]]);
+    assert.match(aloneBody.details.rejected[0].reason, /UTF-8/);
+
+    // Next to a good file: the good one is stored, the garbled one is listed in rejected.
+    const mixed = await rawUpload([
+      { nameBytes: Buffer.from("ok.md"), content: "fine" },
+      { nameBytes: SOZLESME_CP1254, content: "x" },
+    ]);
+    assert.equal(mixed.status, 201);
+    const mixedBody = await mixed.json() as any;
+    assert.deepEqual(mixedBody.uploaded.map((file: any) => file.name), ["ok.md"]);
+    assert.deepEqual(mixedBody.rejected.map((file: any) => [file.name, file.code]), [[SOZLESME_GARBLED, "INVALID_FILE_NAME"]]);
+
+    // The same name sent as UTF-8, as browsers do, is accepted with its Turkish letters.
+    const utf8 = await rawUpload([{ nameBytes: Buffer.from("Sözleşme.pdf", "utf8"), content: "x" }]);
+    assert.equal(utf8.status, 201);
+    assert.deepEqual((await listFiles(id)).files.map((file: any) => file.name).sort(), ["Sözleşme.pdf", "ok.md"]);
+
+    // A garbled name stored before this check existed can still be deleted over the API.
+    await writeFile(path.join(folder, SOZLESME_GARBLED), "x");
+    assert.ok((await listFiles(id)).files.some((file: any) => file.name === SOZLESME_GARBLED));
+    const removed = await fetch(`${baseUrl}/v1/admin/collections/${id}/files/${encodeURIComponent(SOZLESME_GARBLED)}`, { method: "DELETE" });
+    assert.equal(removed.status, 204);
+    await assert.rejects(stat(path.join(folder, SOZLESME_GARBLED)), { code: "ENOENT" });
   });
 
   it("refuses a source path, blocks document changes while an index job is active, and hides other tenants", async () => {

@@ -61,6 +61,8 @@ export const UPLOAD_TEMP_PREFIX = ".upload-";
 
 const FORBIDDEN_NAME_CHARACTERS = /[<>:"|?*\u0000-\u001f\u007f]/;
 const MAX_NAME_BYTES = 255;
+/** What a UTF-8 decoder puts in place of bytes that are not UTF-8 (U+FFFD, the replacement character). */
+const UNREADABLE_CHARACTER = "\uFFFD";
 
 export function isInsideFolder(parent: string, candidate: string): boolean {
   const relative = path.relative(path.resolve(parent), path.resolve(candidate));
@@ -215,8 +217,13 @@ export async function sourceFingerprint(folder: string): Promise<string> {
 /**
  * Accepts a plain file name with a supported extension. Rejects paths, hidden names (the indexer skips
  * them), characters that are invalid on common file systems and over-long names.
+ *
+ * A new name is also refused when it holds U+FFFD: the name was not sent as UTF-8 (older Windows tools send
+ * their code page, CP1254 for Turkish), so its letters are lost, and different files would arrive under one
+ * name. `existing: true` is for looking up a file already stored: such a name was accepted before this check
+ * existed and must stay deletable; every other check still applies.
  */
-export function checkUploadName(original: string):
+export function checkUploadName(original: string, options: { existing?: boolean } = {}):
   | { ok: true; name: string }
   | { ok: false; code: RejectedUpload["code"]; reason: string } {
   const name = original.normalize("NFC").trim();
@@ -231,6 +238,14 @@ export function checkUploadName(original: string):
   }
   if (FORBIDDEN_NAME_CHARACTERS.test(name)) {
     return { ok: false, code: "INVALID_FILE_NAME", reason: "The file name contains characters that are not allowed: < > : \" | ? * or control characters." };
+  }
+  if (!options.existing && name.includes(UNREADABLE_CHARACTER)) {
+    return {
+      ok: false,
+      code: "INVALID_FILE_NAME",
+      reason:
+        "The file name has letters that could not be read (it was not sent as UTF-8). Rename the file, or upload it from the browser or with a tool that sends UTF-8 names.",
+    };
   }
   if (Buffer.byteLength(name, "utf8") > MAX_NAME_BYTES) {
     return { ok: false, code: "INVALID_FILE_NAME", reason: `The file name is longer than ${MAX_NAME_BYTES} bytes.` };
@@ -283,7 +298,7 @@ export async function listCollectionFiles(folder: string): Promise<CollectionFil
  * the indexer stored in each chunk's metadata.sourcePath (folder + name).
  */
 export async function findCollectionFile(folder: string, fileName: string): Promise<string | null> {
-  const checked = checkUploadName(fileName);
+  const checked = checkUploadName(fileName, { existing: true });
   // Unsupported names cannot have been uploaded; invalid names could point outside the folder.
   if (!checked.ok) return null;
   const target = path.join(folder, checked.name);
