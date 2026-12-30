@@ -1,7 +1,9 @@
 ﻿import assert from "node:assert/strict";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
+import fs from "node:fs/promises";
 import os from "node:os";
+import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { createApp, type AppDependencies } from "../src/app.js";
 import type { CollectionRegistry, RequestContext } from "../src/collections/types.js";
@@ -272,6 +274,23 @@ describe("app foundation", () => {
     assert.equal(body.alive, true);
   });
 
+  it("serves the OpenAPI description as application/yaml, wherever the server is started from", async () => {
+    const original = process.cwd();
+    process.chdir(os.tmpdir());
+    try {
+      const response = await request("/openapi.yaml");
+      assert.equal(response.status, 200);
+      assert.match(response.headers.get("content-type") ?? "", /^application\/yaml/);
+      const body = await response.text();
+      assert.match(body, /^openapi: /);
+      // The answer is the very file the route-coverage test keeps in step with the registered routes.
+      const onDisk = await fs.readFile(path.join(original, "docs", "openapi.yaml"), "utf8");
+      assert.equal(body, onDisk.replace(/\r\n/g, "\n"));
+    } finally {
+      process.chdir(original);
+    }
+  });
+
   it("serves the admin panel wherever the server is started from", async () => {
     const original = process.cwd();
     process.chdir(os.tmpdir());
@@ -298,6 +317,7 @@ describe("app foundation", () => {
     assert.equal(body.endpoints?.collections, "/v1/rag/collections");
     assert.equal(body.endpoints?.query, "/v1/rag/collections/:collectionId/query");
     assert.equal(body.endpoints?.retrieve, "/v1/rag/collections/:collectionId/retrieve");
+    assert.equal(body.endpoints?.openapi, "/openapi.yaml");
     assert.equal(body.endpoints?.testFrontend, undefined);
   });
 

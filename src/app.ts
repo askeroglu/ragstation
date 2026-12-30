@@ -1,4 +1,5 @@
-﻿import path from "node:path";
+﻿import fs from "node:fs/promises";
+import path from "node:path";
 import express, { type Express } from "express";
 import type { CollectionRegistry, RequestContext, SystemOperationsAggregateSummary } from "./collections/types.js";
 import { resolveReadableCollection } from "./collections/resolveReadableCollection.js";
@@ -373,6 +374,7 @@ function configureApp(app: Express): void {
       endpoints: {
         health: "/health",
         ready: "/ready",
+        openapi: "/openapi.yaml",
         adminCollections: "/v1/admin/collections",
         collections: "/v1/rag/collections",
         query: "/v1/rag/collections/:collectionId/query",
@@ -725,6 +727,17 @@ app.get("/ready", async (req, res) => {
   res
     .status(isStrict && !payload.ready ? 503 : 200)
     .json(wantsDetails ? payload.payload : summarizeReadinessPayload(payload.payload));
+});
+
+// The OpenAPI description of this API as the server runs it — the very file the route table is tested
+// against (test/openapi.routes.test.ts), so what is served cannot drift from what the code does.
+app.get("/openapi.yaml", async (_req, res, next) => {
+  try {
+    const spec = await fs.readFile(path.join(APP_ROOT, "docs", "openapi.yaml"), "utf8");
+    res.type("application/yaml").send(spec);
+  } catch (error) {
+    next(error);
+  }
 });
 
 app.use(notFoundHandler);
