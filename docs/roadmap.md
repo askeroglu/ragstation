@@ -27,9 +27,6 @@ An item here says what we want, not how it will be built. Before you write code 
 - **File names from older Windows tools.** Some Windows command-line tools send file names in the Windows code page instead of UTF-8, so non-English letters arrive broken. These names will be refused with a clear message, or converted.
 - **A file name that outlives the root it was indexed in.** A chunk carries the absolute path it was read from, so an index built under one root and read from another (Docker's `/app/...` and a checkout of the same `./data` on one machine, a folder that moved, a database copied across machines) holds the named documents' chunks under paths this server never builds. A [search within given documents](./user_api_endpoints.md#retrieve-within-given-documents) of them now finds the chunks on the paths the index stores (an empty search runs again on the stored paths), but deleting such a document still leaves its chunks behind, and an index that holds the names under another root but none of their chunks still answers `409 SEARCH_FILES_ROOT_MISMATCH` and says to re-index. Planned: store a root-independent name of the document in every chunk at index time, so a moved index needs no re-index for the delete either. An index format change, so every collection is re-indexed once when it ships; until then the re-index the error names is the fix for what remains.
 
-### Apps and AI assistants
-
-
 ### Admin panel
 
 - **Try search settings in the Try it tab.** Change K and the reranker settings (on/off, candidates, minimum score) for one try, then save the values that worked to the collection; only for signed-in panel users, so apps cannot make the server download a model or rerank more. Today: change them in Settings (they apply at once), then search again.
