@@ -292,7 +292,7 @@ function renderPassageNote() {
     let text;
     if (String(value).trim() === "") {
         text = mcp.passages.length === 0
-            ? "Only the read-around tool takes it: run the search tool first, then pick one of its passages."
+            ? "Run the search tool first, then pick one of its passages. A continuationPassageId of a document-part read can be pasted here."
             : `Not set. ${mcp.passages.length} passage${mcp.passages.length === 1 ? "" : "s"} of the last search can be picked below.`;
     } else if (isPassageOfLastSearch(mcp.passages, value)) {
         text = "One of the passages of the last search.";

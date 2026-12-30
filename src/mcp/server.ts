@@ -262,9 +262,9 @@ export function readPartToolInputSchema() {
     pageEnd: z.number().int().positive().optional()
       .describe("The last page to read. With pageStart left out the read covers everything up to this page."),
     section: z.string().min(1).max(500).optional()
-      .describe("The one section to read (the sectioned formats, Markdown, carry one), exactly as " + MCP_TOOL_NAMES.search + "'s `metadata` names it."),
+      .describe("The one section to read (Markdown, Word .docx, PowerPoint, web pages and EPUB carry sections): the whole heading path, as a search result's `location` names it after \"section\" (\"Installation > Linux\"). Its sub-sections have paths of their own and are not part of it."),
     passageId: z.string().optional()
-      .describe("The continuationPassageId of a previous read: the read goes on right after that passage, inside the same window if one is given. Left out, the read starts at the part's beginning."),
+      .describe("The continuationPassageId of a previous read: the read goes on right after that passage. Give the same pageStart, pageEnd and section again, or the read goes on past them. Left out, the read starts at the part's beginning."),
   });
 }
 
@@ -592,6 +592,15 @@ async function buildServer(deps: McpDependencies, runtimeConfig: ResolvedConfig,
         ...(args.section !== undefined ? { section: args.section } : {}),
       };
 
+      // A document taken out of search is not read either, whatever the index still holds of it.
+      const empty = (note: string) => {
+        writeAuditRow(call, { statusCode: 200 });
+        return jsonResult({ collectionId: collection.id, file: document.name, content: "", note });
+      };
+      if ((await registry.listHiddenDocuments(context, keyCollectionId)).includes(document.name)) {
+        return empty("An administrator took this document out of search, so it cannot be read.");
+      }
+
       const adapter = deps.vectorStoreAdapter ?? vectorStoreAdapterFor(runtimeConfig);
       const fetchChunks = async (chunkIndexes: number[]): Promise<Document[]> => {
         try {
@@ -606,43 +615,28 @@ async function buildServer(deps: McpDependencies, runtimeConfig: ResolvedConfig,
         }
       };
 
-      let forwardFrom: number;
-      let backwardFrom: number | undefined;
-      let anchorPath: string | undefined;
-      let emptyNote: string | undefined;
+      let anchor: number;
+      let after: number | undefined;
+      let anchorPath: string;
 
       if (args.passageId !== undefined) {
-        // A continuation: the passage is verified exactly the way readAround verifies its anchor — the chunks of
-        // its range are one file's, their joined text hashes to the id's fingerprint — and its file must be the
-        // document named: the stored path either is the document's own or ends with its name segment for segment
-        // (an index built in another root carries that root's prefix).
+        // A continuation: the passage is verified exactly the way readAround verifies its anchor, and its file
+        // must be the document named (verifyContinuationPassage).
         const passage = parsePassageId(args.passageId);
         if (!passage) throw new HttpError(404, "PASSAGE_NOT_FOUND", "The passageId is not one the collection's reads issued.");
         const indexes: number[] = [];
         for (let index = passage.start; index <= passage.end; index += 1) indexes.push(index);
-        const anchorChunks = await fetchChunks(indexes);
-        const verified = verifyContinuationPassage(anchorChunks, passage, document, resolved.listed);
+        const verified = verifyContinuationPassage(await fetchChunks(indexes), passage, { document, folder: resolved.folder, listed: resolved.listed });
         if (!verified) {
           throw new HttpError(404, "PASSAGE_NOT_FOUND", "The passageId no longer names its passage in the collection's active index, or is not of the document named.");
         }
-        forwardFrom = passage.end + 1;
-        backwardFrom = undefined;
+        anchor = passage.start;
+        after = passage.end;
         anchorPath = verified;
       } else {
-        // A fresh read positions the scan with one plain vector search inside the window: any hit in the part
-        // anchors it — the read itself is the scan, never this search, so the plainest settings are the right
-        // ones (no reranker, MMR, hybrid or neighbours, and no distance threshold: the hit only positions the
-        // scan, however far the question's words sit from the document's).
+        // A fresh read needs one chunk of the document: one plain vector search limited to it. The hit only says
+        // where the document is in the index, so no window, threshold or search setting of the collection applies.
         const embedding = await resolveEmbeddingTarget({ registry, runtimeConfig, context, target: activeEmbeddingTarget(collection) });
-        const metadataWire: Record<string, unknown> = {};
-        if (args.section !== undefined) metadataWire.section = args.section;
-        if (args.pageStart !== undefined || args.pageEnd !== undefined) {
-          const pageRange: Record<string, number> = {};
-          if (args.pageStart !== undefined) pageRange.gte = args.pageStart;
-          if (args.pageEnd !== undefined) pageRange.lte = args.pageEnd;
-          metadataWire.pageNumber = pageRange;
-        }
-        const metadataFilter = Object.keys(metadataWire).length > 0 ? normalizeMetadataFilter(metadataWire) : undefined;
         const question = [args.section, document.name].filter((part) => part !== undefined).join(" ");
         const retrieve = deps.ragHandlers?.retrieveSources ?? retrieveSources;
         const retrieval = await retrieve(question, {
@@ -650,7 +644,6 @@ async function buildServer(deps: McpDependencies, runtimeConfig: ResolvedConfig,
           collectionName: collection.activePhysicalCollection!,
           k: 1,
           sourceFiles: resolved,
-          ...(metadataFilter ? { metadataFilter } : {}),
           runtimeConfig,
           embeddingProvider: embedding.provider,
           embeddingModel: embedding.model,
@@ -663,35 +656,20 @@ async function buildServer(deps: McpDependencies, runtimeConfig: ResolvedConfig,
           requestStartedAt: startedAt,
         });
         const hit = retrieval.sources.find((source) => typeof source.chunkIndex === "number" && typeof source.sourcePath === "string");
-        if (hit === undefined) {
-          // Nothing of the document is in the window (or it has no chunks yet): the empty answer, without a scan.
-          forwardFrom = -1;
-          anchorPath = undefined;
-          emptyNote = "No passage of this document is in that part of it. The document may not reach those pages, may not carry page numbers at all (only the paged formats do), or may have no such section — or it has not been indexed yet.";
-        } else {
-          forwardFrom = hit.chunkIndex!;
-          backwardFrom = hit.chunkIndex! - 1;
-          anchorPath = hit.sourcePath;
-        }
+        if (hit === undefined) return empty("Nothing of this document is in the index: it may not have been indexed yet, or no text could be read from it.");
+        anchor = hit.chunkIndex!;
+        anchorPath = hit.sourcePath!;
       }
 
-      if (emptyNote !== undefined) {
-        writeAuditRow(call, { statusCode: 200 });
-        return jsonResult({ collectionId: collection.id, file: document.name, content: "", note: emptyNote });
-      }
-
-      // The file's chunks are matched by their stored path: the document's own on this server, and the one the
-      // anchor itself carries — the two differ when the index was built in another root, and either is the file's.
-      const storedPaths = [...new Set([document.sourcePath, anchorPath].filter((one): one is string => typeof one === "string"))];
       const outcome = await readDocumentPartForModel({
         collection,
-        runtimeConfig,
-        storedPaths,
+        file: document.name,
+        // The document's own path on this server, and the one the index carries when it was built in another root.
+        storedPaths: [document.sourcePath, anchorPath],
         window,
-        forwardFrom,
-        backwardFrom,
+        anchor,
+        after,
         fetchChunks,
-        continued: args.passageId !== undefined,
       });
       writeAuditRow(call, { statusCode: 200 });
       return jsonResult(outcome);

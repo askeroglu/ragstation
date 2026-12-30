@@ -3,7 +3,7 @@ import type { Document } from "@langchain/core/documents";
 import type { RagCollection } from "../collections/types.js";
 import { MAX_RETRIEVAL_K, type ResolvedConfig } from "../config.js";
 import { collectionFolder, type CollectionFile } from "../documents/collectionFiles.js";
-import { expandFolder } from "../documents/searchFiles.js";
+import { expandFolder, storedAsAnotherDocument, storedUnderAnotherRoot, type SearchFile } from "../documents/searchFiles.js";
 import { auditErrorMessage, buildErrorReply } from "../http/errors.js";
 import { MCP_TOOL_NAMES } from "./toolNames.js";
 import type { RequestContext } from "../http/requestContext.js";
@@ -581,9 +581,22 @@ export type DocumentPartWindow = {
   section?: string;
 };
 
-/** How many chunk indexes one step of the scan loads at once, and the most one read loads altogether. */
+/** How many chunks one step of the forward read loads, and the most one answer holds. */
 export const READ_PART_BATCH_CHUNKS = 8;
 export const MAX_READ_PART_CHUNKS = 48;
+
+/** How many chunks one step of the search for a section loads, and how many probes one step of a bisection does. */
+const SECTION_SCAN_CHUNKS = 200;
+const BISECT_PROBES = 16;
+/** Further past any chunk of a file than a file can reach: an index there is missing or another file's. */
+const PAST_ANY_FILE = 2 ** 22;
+
+/** The last page a chunk reaches, or undefined for a chunk without page numbers. */
+function lastPageOf(doc: Document): number | undefined {
+  const first = doc.metadata.pageNumber;
+  if (typeof first !== "number") return undefined;
+  return typeof doc.metadata.pageEnd === "number" ? (doc.metadata.pageEnd as number) : first;
+}
 
 /**
  * True when the chunk belongs to the window: a section by equality (the metadata filter's own rule) and pages by
@@ -593,11 +606,10 @@ export const MAX_READ_PART_CHUNKS = 48;
 export function chunkInPartWindow(doc: Document, window: DocumentPartWindow): boolean {
   if (window.section !== undefined && doc.metadata.section !== window.section) return false;
   if (window.pageStart !== undefined || window.pageEnd !== undefined) {
-    const first = doc.metadata.pageNumber;
-    if (typeof first !== "number") return false;
-    const last = typeof doc.metadata.pageEnd === "number" ? (doc.metadata.pageEnd as number) : first;
+    const last = lastPageOf(doc);
+    if (last === undefined) return false;
     if (window.pageStart !== undefined && last < window.pageStart) return false;
-    if (window.pageEnd !== undefined && first > window.pageEnd) return false;
+    if (window.pageEnd !== undefined && (doc.metadata.pageNumber as number) > window.pageEnd) return false;
   }
   return true;
 }
@@ -611,167 +623,173 @@ export type ReadDocumentPartOutcome = {
   endLocation?: string;
   ocr?: boolean;
   ocrConfidence?: number;
-  /** The id to pass back as `passageId` when the budget stopped the read before the part's end; absent at the end. */
+  /** The id to pass back as `passageId` when one read could not hold the rest of the part; absent at its end. */
   continuationPassageId?: string;
   note?: string;
 };
 
 /**
+ * Whether two consecutive chunks can share text. The splitter overlaps the pieces of one stretch of text only: never
+ * across records, sections, sheets or slides, nor between groups of whole table rows. Looking for an overlap there
+ * would drop text the document really repeats (two equal rows).
+ */
+function canOverlap(first: Document, second: Document): boolean {
+  for (const key of ["recordId", "section", "sheet", "slideNumber"]) {
+    if (first.metadata[key] !== second.metadata[key]) return false;
+  }
+  const end = first.metadata.rowEnd;
+  const start = second.metadata.rowStart;
+  return !(typeof end === "number" && typeof start === "number" && start > end);
+}
+
+/**
  * Reads one part of one document for a model, in file order, as one continuous text. The chunks of a file are
- * contiguous and gapless in the collection's chunkIndex order (the build writes them so), so the part is a run:
- * the scan walks backward from the anchor to where the run enters the window (or the document starts), then
- * forward in file order, and stops a direction at the first chunk that is foreign or outside the window. The
- * forward side spends the character budget like a search does (whole chunks, never cut); when it stops for the
- * budget rather than the part's end, the answer carries a continuationPassageId the next call passes as
- * `passageId` to go on where this one stopped.
+ * contiguous and gapless in the collection's chunkIndex order (the build writes them so), so from any one chunk of
+ * the file (`anchor`) the file's first chunk is found by bisection, then the part's: by bisection for pages (the
+ * page a chunk reaches never goes back), by reading on for a section. The read then goes forward and stops at the
+ * first chunk that is another file's or outside the window, at the text budget or at MAX_READ_PART_CHUNKS; in the
+ * last two cases the answer carries a continuationPassageId. A chunk is never cut: the first one is given whole
+ * even when it alone is longer than the budget.
  *
- * The walk never trusts the call: the file is the stored paths the server resolved the name to, and a chunk whose
- * sourcePath is not one of them ends the run — the file boundary — whatever the indexes around it hold.
+ * The walk never trusts the call: the file is the stored paths the server resolved the name to.
  */
 export async function readDocumentPartForModel(input: {
-  collection: Pick<RagCollection, "id" | "displayName" | "sourceFolder">;
-  runtimeConfig: Pick<ResolvedConfig, "uploadsDir" | "projectRoot" | "sourceFoldersDir">;
+  collection: Pick<RagCollection, "id">;
+  /** The document's name in the collection's list. */
+  file: string;
   /** The stored sourcePaths the file's name resolved to (one file can be stored under more than one root). */
   storedPaths: readonly string[];
   window: DocumentPartWindow;
-  /** The chunk index the forward read starts at. */
-  forwardFrom: number;
-  /** The chunk index the backward scan starts at (a fresh read's anchor minus one); absent: forward only. */
-  backwardFrom?: number;
+  /** The chunk index of any one chunk of the file. */
+  anchor: number;
+  /** A continuation: the last chunk index the earlier read gave. */
+  after?: number;
   /** Loads chunks by their chunkIndex (tests inject a fake); the server passes the vector store adapter's read. */
   fetchChunks: (chunkIndexes: number[]) => Promise<Document[]>;
   maxTextChars?: number;
-  /** True when the read continues an earlier one: the empty answer then says the part is read to its end. */
-  continued?: boolean;
 }): Promise<ReadDocumentPartOutcome> {
   const paths = new Set(input.storedPaths);
+  const { window } = input;
   const budget = input.maxTextChars ?? MAX_RESULT_TEXT_CHARS;
-  const byIndex = new Map<number, Document>();
-  const missing = new Set<number>();
-  let scanned = 0;
-  let scanCapped = false;
+  const loaded = new Map<number, Document | undefined>();
 
   const load = async (indexes: number[]): Promise<void> => {
-    const wanted = indexes.filter((index) => index >= 0 && !byIndex.has(index) && !missing.has(index));
+    const wanted = indexes.filter((index) => !loaded.has(index));
     if (wanted.length === 0) return;
-    if (scanned + wanted.length > MAX_READ_PART_CHUNKS) {
-      scanCapped = true;
-      return;
+    for (const index of wanted) loaded.set(index, undefined);
+    for (const doc of await input.fetchChunks(wanted)) {
+      if (typeof doc.metadata.chunkIndex === "number") loaded.set(doc.metadata.chunkIndex, doc);
     }
-    scanned += wanted.length;
-    for (const index of wanted) missing.add(index);
-    const docs = await input.fetchChunks(wanted);
-    for (const doc of docs) {
-      const chunkIndex = doc.metadata.chunkIndex;
-      if (typeof chunkIndex === "number") {
-        byIndex.set(chunkIndex, doc);
-        missing.delete(chunkIndex);
+  };
+  /** The chunk at an index when it is one of this file's. */
+  const ofFile = (index: number): Document | undefined => {
+    const doc = loaded.get(index);
+    return doc && typeof doc.metadata.sourcePath === "string" && paths.has(doc.metadata.sourcePath) ? doc : undefined;
+  };
+  /** The smallest index of [low, high] that holds, for a test false up to some index and true from it on (`high` holds). */
+  const bisect = async (low: number, high: number, holds: (index: number) => boolean): Promise<number> => {
+    while (low < high) {
+      const step = Math.ceil((high - low) / BISECT_PROBES);
+      const probes: number[] = [];
+      for (let index = low; index < high; index += step) probes.push(index);
+      await load(probes);
+      const first = probes.findIndex(holds);
+      if (first === -1) low = probes[probes.length - 1]! + 1;
+      else {
+        high = probes[first]!;
+        if (first > 0) low = probes[first - 1]! + 1;
+        else low = high;
       }
+    }
+    return low;
+  };
+
+  /** Where the part starts: the first chunk of the file that is in the window, or an index that holds none. */
+  const partStart = async (): Promise<number> => {
+    let index = await bisect(0, input.anchor, (at) => ofFile(at) !== undefined);
+    const { pageStart, pageEnd, section } = window;
+    if (pageStart !== undefined) {
+      index = await bisect(index, input.anchor + PAST_ANY_FILE, (at) => {
+        const doc = ofFile(at);
+        return doc === undefined || (lastPageOf(doc) ?? 0) >= pageStart;
+      });
+    }
+    if (section === undefined) return index;
+    for (;; index += 1) {
+      if (!loaded.has(index)) await load(range(index, index + SECTION_SCAN_CHUNKS - 1));
+      const doc = ofFile(index);
+      if (!doc || chunkInPartWindow(doc, window)) return index;
+      if (pageEnd !== undefined && (doc.metadata.pageNumber as number) > pageEnd) return index;
     }
   };
 
-  const belongs = (doc: Document | undefined): doc is Document =>
-    doc !== undefined
-    && typeof doc.metadata.sourcePath === "string"
-    && paths.has(doc.metadata.sourcePath as string)
-    && chunkInPartWindow(doc, input.window);
+  const belongs = (index: number): Document | undefined => {
+    const doc = ofFile(index);
+    return doc && chunkInPartWindow(doc, window) ? doc : undefined;
+  };
 
-  // Backward: the nearest in-window chunk first, stopping at the first that does not belong — nothing beyond it
-  // can re-enter, the run being contiguous. windowStart ends at the first chunk of the part.
-  let windowStart = input.forwardFrom;
-  if (input.backwardFrom !== undefined) {
-    let cursor = input.backwardFrom;
-    let scanning = true;
-    while (scanning && cursor >= 0) {
-      const batchStart = Math.max(0, cursor - READ_PART_BATCH_CHUNKS + 1);
-      const before = scanned;
-      await load(range(batchStart, cursor));
-      if (scanned === before && scanCapped) break;
-      for (let index = cursor; index >= batchStart; index -= 1) {
-        const doc = byIndex.get(index);
-        if (!belongs(doc)) {
-          scanning = false;
-          break;
-        }
-        windowStart = index;
-      }
-      cursor = batchStart - 1;
-    }
+  let from: number;
+  if (input.after === undefined) {
+    from = await partStart();
+  } else {
+    await load([input.after]);
+    // A continuation inside the part reads on; one from a passage before the part starts at the part.
+    from = belongs(input.after) ? input.after + 1 : Math.max(await partStart(), input.after + 1);
   }
 
-  // Forward in file order from the part's start: whole chunks while the budget reaches, stopping at the first
-  // chunk outside the part. The run's first and last index make the continuation id.
   const kept: Array<{ index: number; doc: Document }> = [];
   let used = 0;
   let partEnded = false;
-  let cursor = windowStart;
-  let forwardDone = false;
-  while (!forwardDone) {
-    const before = scanned;
-    await load(range(cursor, cursor + READ_PART_BATCH_CHUNKS - 1));
-    if (scanned === before && scanCapped) break;
-    let advanced = false;
-    for (let index = cursor; index < cursor + READ_PART_BATCH_CHUNKS; index += 1) {
-      const doc = byIndex.get(index);
-      if (!belongs(doc)) {
-        partEnded = true;
-        forwardDone = true;
-        break;
-      }
-      if (used + doc.pageContent.length > budget) {
-        forwardDone = true;
-        break;
-      }
-      kept.push({ index, doc });
-      used += doc.pageContent.length;
-      advanced = true;
+  for (let index = from; ; index += 1) {
+    if (!loaded.has(index)) await load(range(index, index + READ_PART_BATCH_CHUNKS - 1));
+    const doc = belongs(index);
+    if (!doc) {
+      partEnded = true;
+      break;
     }
-    if (!advanced && !forwardDone) break;
-    cursor += READ_PART_BATCH_CHUNKS;
+    if (kept.length === MAX_READ_PART_CHUNKS || (kept.length > 0 && used + doc.pageContent.length > budget)) break;
+    kept.push({ index, doc });
+    used += doc.pageContent.length;
   }
 
-  const prefixes = collectionFilePrefixes(input.collection, input.runtimeConfig);
-  const firstDoc = kept[0]?.doc;
-  const file = fileName(firstDoc?.metadata.sourcePath as string | undefined, prefixes, input.runtimeConfig) ?? "";
-  const notes: string[] = [];
-
+  const head = { collectionId: input.collection.id, file: input.file };
   if (kept.length === 0) {
-    const windowed = input.window.pageStart !== undefined || input.window.pageEnd !== undefined || input.window.section !== undefined;
-    notes.push(input.continued
+    const windowed = window.pageStart !== undefined || window.pageEnd !== undefined || window.section !== undefined;
+    const note = input.after !== undefined
       ? "Nothing of this document follows that passage; the part is read to its end."
       : windowed
         ? "No passage of this document is in that part of it. The document may not reach those pages, may not carry page numbers at all (only the paged formats do), or may have no such section."
-        : "No passage of this document could be read.");
-    return { collectionId: input.collection.id, file, content: "", note: notes.join(" ") };
+        : "No passage of this document could be read.";
+    return { ...head, content: "", note };
   }
 
-  // The run is consecutive by construction; join it the way the neighbouring passages do, without the overlap.
+  // Joined without the splitter's overlap. The continuation id is bound to the text as a search merges it
+  // (joinOverlapping), the one form the verification of an id rebuilds.
   let content = kept[0]!.doc.pageContent;
-  for (const entry of kept.slice(1)) content = joinOverlapping(content, entry.doc.pageContent);
-
-  const lastDoc = kept[kept.length - 1]!.doc;
-  const firstLocation = describeSourceLocation(sourceLocation(firstDoc!.metadata));
-  const lastLocation = describeSourceLocation(sourceLocation(lastDoc.metadata));
-  const anyOcr = kept.some((entry) => entry.doc.metadata.ocr === true);
-  const ocrConfidence = anyOcr
-    ? Math.min(...kept.map((entry) => entry.doc.metadata.ocr === true ? (entry.doc.metadata.ocrConfidence as number | undefined) ?? 100 : 100))
-    : undefined;
-
-  if (!partEnded) {
-    notes.push("The part continues past what one read can hold; pass continuationPassageId back as `passageId` to read on.");
+  let merged = content;
+  for (let at = 1; at < kept.length; at += 1) {
+    const doc = kept[at]!.doc;
+    content = canOverlap(kept[at - 1]!.doc, doc) ? joinOverlapping(content, doc.pageContent) : `${content}\n${doc.pageContent}`;
+    merged = joinOverlapping(merged, doc.pageContent);
   }
-  if (scanCapped) {
-    notes.push(`One read scans at most ${MAX_READ_PART_CHUNKS} chunks; a longer document is read in several calls.`);
+
+  const firstLocation = describeSourceLocation(sourceLocation(kept[0]!.doc.metadata));
+  const lastLocation = describeSourceLocation(sourceLocation(kept[kept.length - 1]!.doc.metadata));
+  const ocrChunks = kept.filter((entry) => entry.doc.metadata.ocr === true);
+  const confidences = ocrChunks.map((entry) => entry.doc.metadata.ocrConfidence).filter((value): value is number => typeof value === "number");
+  const notes: string[] = [];
+  if (!partEnded) {
+    notes.push("The part continues past what one read can hold; pass continuationPassageId back as `passageId`, with the same `pageStart`, `pageEnd` and `section`, to read on.");
   }
 
   return {
-    collectionId: input.collection.id,
-    file,
+    ...head,
     content,
     ...(firstLocation ? { location: firstLocation } : {}),
     ...(lastLocation && lastLocation !== firstLocation ? { endLocation: lastLocation } : {}),
-    ...(anyOcr ? { ocr: true, ocrConfidence: Math.round(ocrConfidence!) } : {}),
-    ...(!partEnded ? { continuationPassageId: passageIdFor(kept[0]!.index, kept[kept.length - 1]!.index, content) } : {}),
+    ...(ocrChunks.length > 0 ? { ocr: true } : {}),
+    ...(confidences.length > 0 ? { ocrConfidence: Math.round(Math.min(...confidences)) } : {}),
+    ...(!partEnded ? { continuationPassageId: passageIdFor(kept[0]!.index, kept[kept.length - 1]!.index, merged) } : {}),
     ...(notes.length > 0 ? { note: notes.join(" ") } : {}),
   };
 }
@@ -786,16 +804,15 @@ function range(from: number, to: number): number[] {
 /**
  * Verifies a continuation passage the way readAround verifies its anchor — the chunks of the id's range are all
  * there, are one file's, and their joined text hashes to the id's fingerprint — and answers the file's stored
- * path when it is also the document the call named: either the document's own path on this server, or a path that
- * ends with the document's name segment for segment (an index built in another root carries that root's prefix,
- * whatever it was). Null when any of that does not hold: the call answers PASSAGE_NOT_FOUND.
+ * path when it is also the document the call named: the document's own path on this server, or the same document
+ * under another root, recognised by the rule a search recognises it by (`storedUnderAnotherRoot`). Null when any
+ * of that does not hold: the call answers PASSAGE_NOT_FOUND.
  */
 export function verifyContinuationPassage(
   chunks: readonly Document[],
   passage: { start: number; end: number; hash: string },
-  document: { name: string; sourcePath: string },
-  /** Every name of the collection's document list: a stored path that is another document's is never this one's. */
-  listedNames: readonly string[] = [],
+  /** The named document, the collection's folder here and every name of its document list. */
+  scope: { document: SearchFile; folder: string; listed: readonly string[] },
 ): string | null {
   const byIndex = new Map<number, Document>();
   for (const doc of chunks) {
@@ -815,25 +832,10 @@ export function verifyContinuationPassage(
   let joined = anchor[0]!.pageContent;
   for (const doc of anchor.slice(1)) joined = joinOverlapping(joined, doc.pageContent);
   if (passageHash(joined) !== passage.hash) return null;
-  if (sourcePath === document.sourcePath) return sourcePath;
-  // The other-root case: the stored path ends with the document's name, segment for segment, under whatever root
-  // the index was built in. Both separators are folded, one spelling of the same letters (NFC) is compared.
-  const partsOf = (value: string) => value.replace(/\\/g, "/").normalize("NFC").split("/").filter((part) => part.length > 0);
-  const storedParts = partsOf(sourcePath);
-  const nameParts = partsOf(document.name);
-  if (nameParts.length === 0 || storedParts.length < nameParts.length) return null;
-  const tailMatches = (parts: string[]): boolean =>
-    parts.length <= storedParts.length
-    && storedParts.slice(storedParts.length - parts.length).every((part, position) => part === parts[position]);
-  if (!tailMatches(nameParts)) return null;
-  // The ambiguity the collection's own list settles: when another document's name is a longer tail of the same
-  // stored path ("sub/manual.pdf" against "manual.pdf"), the path is that document's, never this one's.
-  for (const other of listedNames) {
-    if (other === document.name) continue;
-    const otherParts = partsOf(other);
-    if (otherParts.length > nameParts.length && tailMatches(otherParts)) return null;
-  }
-  return sourcePath;
+  if (sourcePath === scope.document.sourcePath) return sourcePath;
+  return storedUnderAnotherRoot(sourcePath, scope.document, scope.folder) && !storedAsAnotherDocument(sourcePath, scope.document, scope)
+    ? sourcePath
+    : null;
 }
 
 
@@ -906,6 +908,11 @@ const TOOL_ERROR_TEXT_BY_TOOL: Partial<Record<ToolSubject, Record<string, string
     COLLECTION_NOT_READY: "The collection has no index yet, so nothing of it can be read. Its owner must add documents and index it.",
     COLLECTION_INDEXING: "The collection is being indexed for the first time and cannot be read yet.",
     PASSAGE_NOT_FOUND: "That passage is not in the collection's index, or is not of the document named: the collection may have been re-indexed since the read that issued the id, or the id belongs to another document. Read the part again without it.",
+    EMBEDDING_PROVIDER_NOT_CONFIGURED: "The collection's embedding service is not set up, so its documents cannot be read. Its owner must fix that.",
+    EMBEDDING_PROVIDER_UNREACHABLE: "The collection's embedding service cannot be reached right now.",
+    EMBEDDING_PROVIDER_ERROR: "The collection's embedding service refused the read.",
+    EMBEDDING_DIMENSION_MISMATCH: "The collection's index does not fit its embedding model, so it cannot be read. Its owner must re-index it.",
+    SEARCH_FILES_ROOT_MISMATCH: "This collection's index holds that document under the paths of the root the index was built in — another server, container or checkout of the same documents — which this server does not have, so it cannot be read here. Its owner must re-index the collection.",
     SEARCH_FILES_NOT_FOUND: `The document you named is not in this collection, so nothing was read. Call ${MCP_TOOL_NAMES.documents} to read the names the collection holds and name one of them.`,
   },
 };

@@ -423,7 +423,7 @@ describe("the MCP test's fields follow the chosen tool", () => {
     const box = fieldBox("passageId");
     assert.deepEqual(box.children.map((node) => node.tagName), ["LABEL", "INPUT", "LABEL", "SELECT", "P", "P"],
       "the id field, the picker under it and the two notes");
-    assert.match(notesOfBox(box).join(" "), /Only the read-around tool takes it: run the search tool first/);
+    assert.match(notesOfBox(box).join(" "), /Run the search tool first, then pick one of its passages/);
 
     // A search fills the picker with what it returned, best first.
     chooseTool("ragstation_search");
