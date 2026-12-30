@@ -3,6 +3,7 @@ import type { Document } from "@langchain/core/documents";
 import type { RagCollection } from "../collections/types.js";
 import { MAX_RETRIEVAL_K, type ResolvedConfig } from "../config.js";
 import { collectionFolder, type CollectionFile } from "../documents/collectionFiles.js";
+import { expandFolder } from "../documents/searchFiles.js";
 import { auditErrorMessage, buildErrorReply } from "../http/errors.js";
 import { MCP_TOOL_NAMES } from "./toolNames.js";
 import type { RequestContext } from "../http/requestContext.js";
@@ -107,13 +108,13 @@ export type McpDocument = {
 
 export type McpDocumentsResult = {
   collectionId: string;
-  /** How many documents the list being paged holds (only the files the indexer reads, matching the folder filter when one was given). */
+  /** How many documents the whole list holds, every page of it (only the files the indexer reads, matching the folder filter when one was given). */
   fileCount: number;
   /** Sorted by file name, one page of at most the call's limit. */
   documents: McpDocument[];
   /** Only when documents were left out after this page: how many, and nextCursor continues the list there. */
   omittedDocuments?: number;
-  /** The cursor the next page starts with, only when there is one; pass it back as `cursor`. */
+  /** Where the next page starts, only when there is one; pass it back as `from`. */
   nextCursor?: string;
   /** A factual sentence when documents were left out or the collection holds none. */
   note?: string;
@@ -134,14 +135,15 @@ export function documentFileName(name: string): string {
  * the folder listing), sorted by name, one page at a time. The names stay relative to the collection's folder, as
  * the search's `file` does: never an absolute path.
  *
- * The page is a keyset one: `cursor` is the file name the previous page ended with (its `nextCursor`), and the
- * next page is the names sorting strictly after it — so a document added or removed between calls neither repeats
- * nor swallows a page, and a cursor whose own file is gone still continues where it left off. Sorting and paging
- * use the names as the model reads them, so the order the pages walk is the order the model sees; two files whose
- * names differ only in characters the one-line form strips are the one order it cannot keep apart, and one may
- * then repeat across a page break.
- * `folder` narrows the list before it is paged: the prefix of the names, with a trailing slash added when missing,
- * so `reports` and `reports/` both mean every document under it — the same folders the search's `files` walks.
+ * The page is a keyset one: `cursor` is what the previous page gave as `nextCursor`, the name of its last document
+ * as the server holds it, and the next page is the documents sorting strictly after it — so a document added or
+ * removed between calls neither repeats nor swallows a page, and a cursor whose own file is gone still continues
+ * where it left off. The order is the one of the names as the model reads them, and the server's own name settles
+ * the names that read the same (the one-line form strips or cuts what tells them apart), so no two documents share
+ * a place in it. For every ordinary name the two are the same string.
+ * `folder` narrows the list before it is paged and is matched as the search's `files` matches a folder
+ * (`expandFolder`: word for word first, else regardless of letter case and Turkish letters), with or without the
+ * trailing slash; the root (`/`) is the whole list.
  * A document an administrator took out of search stays on the list with `includeInSearch: false`, so the model can
  * say why a file it was asked about answers nothing, instead of listing a file the search can never find as if it
  * were searchable.
@@ -155,8 +157,13 @@ export function documentsResultForModel(input: {
   cursor?: string;
   maxDocuments?: number;
 }): McpDocumentsResult {
-  const folder = input.folder === undefined ? undefined : `${input.folder.replace(/\\/g, "/").replace(/^\/+/, "").replace(/\/+$/, "")}/`;
-  const sorted = input.files
+  const trimmed = input.folder?.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  const folder = trimmed ? `${trimmed}/` : undefined;
+  const inFolder = folder === undefined ? undefined : new Set(expandFolder(input.files.map((file) => file.name), folder));
+  // The order of the list: the name the model reads, then the server's own name.
+  const compare = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+  const listed = input.files
+    .filter((file) => inFolder === undefined || inFolder.has(file.name))
     .map((file) => ({
       rawName: file.name,
       file: documentFileName(file.name),
@@ -164,26 +171,24 @@ export function documentsResultForModel(input: {
       modifiedAt: file.modifiedAt,
       ocrNeed: file.ocrNeed,
     }))
-    .sort((left, right) => (left.file < right.file ? -1 : left.file > right.file ? 1 : 0));
-  const filtered = sorted.filter((file) =>
-    (folder === undefined || file.rawName.replace(/\\/g, "/").startsWith(folder))
-    && (input.cursor === undefined || file.file > input.cursor));
-  const budget = input.maxDocuments ?? MAX_LISTED_DOCUMENTS;
-  const page = filtered.slice(0, budget);
-  const omitted = filtered.length - page.length;
+    .sort((left, right) => compare(left.file, right.file) || compare(left.rawName, right.rawName));
+  const after = input.cursor === undefined ? undefined : { file: documentFileName(input.cursor), rawName: input.cursor };
+  const remaining = after === undefined
+    ? listed
+    : listed.filter((entry) => (compare(entry.file, after.file) || compare(entry.rawName, after.rawName)) > 0);
+  const page = remaining.slice(0, input.maxDocuments ?? MAX_LISTED_DOCUMENTS);
+  const omitted = remaining.length - page.length;
   const documents: McpDocument[] = page.map(({ rawName, ...rest }) => ({ ...rest, includeInSearch: !input.hiddenNames?.has(rawName) }));
-  const shown: McpDocumentsResult = { collectionId: input.collectionId, fileCount: filtered.length, documents };
+  const shown: McpDocumentsResult = { collectionId: input.collectionId, fileCount: listed.length, documents };
   if (omitted > 0) {
     shown.omittedDocuments = omitted;
-    shown.nextCursor = documents[documents.length - 1]!.file;
+    shown.nextCursor = page[page.length - 1]!.rawName;
     shown.note = `${omitted} more document${omitted === 1 ? "" : "s"} after this page; call again with the nextCursor as \`from\` to continue, or narrow the list with \`folder\`.`;
   }
-  if (filtered.length === 0) {
-    shown.note = input.cursor !== undefined
-      ? "No documents after this cursor."
-      : folder !== undefined
-        ? `No documents under ${folder}.`
-        : "The collection holds no documents yet.";
+  if (listed.length === 0) {
+    shown.note = folder !== undefined ? `No documents under ${folder}.` : "The collection holds no documents yet.";
+  } else if (page.length === 0) {
+    shown.note = "No documents after this cursor.";
   }
   return shown;
 }

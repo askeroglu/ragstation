@@ -128,7 +128,7 @@ const listOutputSchema = z.strictObject({
 
 const documentsOutputSchema = z.strictObject({
   collectionId: z.string(),
-  fileCount: z.number().describe("How many documents the list being paged holds, matching the folder filter when one was given."),
+  fileCount: z.number().describe("How many documents the whole list holds, every page of it, matching the folder filter when one was given."),
   documents: z.array(z.strictObject({
     file: z.string().describe("The file as the collection's document list and the search results name it, relative to the collection's folder."),
     sizeBytes: z.number(),
@@ -137,7 +137,7 @@ const documentsOutputSchema = z.strictObject({
     includeInSearch: z.boolean().describe("False when an administrator took the document out of search: no search finds it, however it is named."),
   })).describe("Sorted by file name, one page; only files the indexer reads."),
   omittedDocuments: z.number().optional().describe("How many documents follow this page, only when any do."),
-  nextCursor: z.string().optional().describe("Pass back as `cursor` for the next page; only when documents follow this page."),
+  nextCursor: z.string().optional().describe("Pass back as `from` for the next page; only when documents follow this page."),
   note: z.string().optional(),
 });
 
@@ -201,16 +201,17 @@ export function mcpToolInputSchemas(texts: { defaultK?: number; maxSearchFiles: 
 
 /**
  * What `ragstation_list_documents` takes: nothing needed — the first page is the answer then — and the paging and
- * narrowing of a longer list. The cursor is the previous page's nextCursor verbatim; it is the file name the page
- * ended with, so the next page is the names after it, whoever added or removed documents in between.
+ * narrowing of a longer list. `from` is the previous page's nextCursor verbatim: the name the page ended with, so
+ * the next page is the names after it, whoever added or removed documents in between.
  */
 export function documentsToolInputSchema() {
   return z.strictObject({
     folder: z.string().trim().min(1).max(1000).optional()
       .meta({ examples: ["reports/2026/", "reports"] })
       .describe("To list only the documents under one folder: its path, with or without the trailing slash — the same folders "
-        + MCP_TOOL_NAMES.search + "'s `files` walks, every document under it recursively. Left out, the whole collection is listed."),
-    from: z.string().max(300).optional()
+        + MCP_TOOL_NAMES.search + "'s `files` walks, matched the same way, every document under it recursively. Left out, the whole collection is listed."),
+    // The longest name a folder collection can hold: a relative path of the file system, not one upload's 255 bytes.
+    from: z.string().max(4096).optional()
       .describe("To continue a longer list: the nextCursor of the previous answer, exactly as it came back. Left out, the first page is returned."),
     limit: z.number().int().positive().max(MAX_LISTED_DOCUMENTS).optional()
       .describe(`How many documents one page carries at most, 1-${MAX_LISTED_DOCUMENTS}; ${MAX_LISTED_DOCUMENTS} when left out.`),

@@ -692,6 +692,13 @@ describe("the MCP endpoint", () => {
       assert.deepEqual(rest.documents.map((entry: any) => entry.file), ["doc-0200.md", "doc-0201.md", "doc-0202.md", "doc-0203.md", "doc-0204.md"]);
       assert.equal(rest.nextCursor, undefined, "the last page continues nowhere");
       assert.equal(rest.omittedDocuments, undefined);
+      assert.equal(rest.fileCount, 205, "every page counts the whole list");
+
+      // The answer's own schema names the argument the tool takes: the schema refuses any other.
+      const tools = await legacy("tools/list", {}, bearer);
+      const listTool = tools.message.result.tools.find((tool: any) => tool.name === DOCUMENTS);
+      assert.match(listTool.outputSchema.properties.nextCursor.description, /`from`/);
+      assert.ok(listTool.inputSchema.properties.from.maxLength >= 4096, "a nextCursor of a long server-folder path is accepted back");
     } finally {
       rmSync(uploadsDir, { recursive: true, force: true });
     }
