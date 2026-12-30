@@ -1574,7 +1574,7 @@ paths:
         returned keeps it — editing the set does not break the per-question comparison of runs; a question
         without one is new and gets a generated id. A run keeps its own snapshot of the questions it searched, so
         replacing the set never rewrites a past or running run. The answer's warnings say which expectFile names
-        match no document, match several (a bare name in two subfolders), or cannot be found while the document
+        match no document, match several (a bare name in two folders), or cannot be found while the document
         is out of search or unsupported — they never block the write.
       security:
         - AdminSessionCookie: []
@@ -1620,16 +1620,17 @@ paths:
         one question set answer which settings suit the collection best. What a run never changes: the embedding —
         queries must use the model the active index was built with. Runs of one server execute one after another.
         A collection has at most one unfinished run, and at most 50 runs are kept (starting one more drops the
-        oldest finished one). A run fails when the collection is re-indexed while it goes, when a search fails or
-        times out, and when the reranker, keyword search or MMR it asks for could not run.
+        oldest finished one). A run fails when the collection is re-indexed while it goes, when the reranker,
+        keyword search or MMR it asks for could not run, and when three questions in a row (or all of them)
+        cannot be searched.
         409 EVALUATION_RUN_REFUSED when the collection has no questions (details.reason no_questions), was never
         indexed (never_indexed) or has an unfinished run (run_active).
-        How a run measures: every question is searched at least 10 deep and without the distance threshold, so
-        hit@1/hit@5/MRR are properties of the ordering and two runs compare like with like whatever their k; the
-        threshold and k of the settings are then applied in the measurement — hitWithinThreshold and hitVisible
-        are what they honestly mean. A question whose search fails is recorded with its error and excluded from
-        the shares (an error is not a miss); the run itself fails when several questions in a row cannot be
-        searched, or none at all. A running run can be cancelled (POST .../runs/{runId}/cancel).
+        How a run measures: each question is searched twice. The measured search has no distance threshold and
+        goes at least 10 deep (with a reranker, as deep as its candidate pool): hit@1/hit@5/MRR and
+        hitWithinThreshold come from it. The live search is the one /retrieve makes with the run's settings:
+        hitVisible and correctlyRejected come from it. A question whose search fails is recorded with its error
+        and excluded from the shares (an error is not a miss). A running run can be cancelled
+        (POST .../runs/{runId}/cancel).
       security:
         - AdminSessionCookie: []
       parameters:
@@ -6869,7 +6870,7 @@ components:
               reason:
                 type: string
                 enum: [no_matching_document, ambiguous_match, document_out_of_search, document_not_supported]
-                description: "no_matching_document: nothing of that name (a typo counts as a miss in every run). ambiguous_match: a bare name matching files in more than one subfolder measures whichever ranks first. document_out_of_search: the document is taken out of search and cannot hit while hidden. document_not_supported: the indexer never reads this file type, so it can never hit."
+                description: "no_matching_document: nothing of that name (a typo counts as a miss in every run). ambiguous_match: a bare name matching searchable documents in more than one folder measures whichever ranks first. document_out_of_search: the document is taken out of search and cannot hit while hidden. document_not_supported: the indexer never reads this file type, so it can never hit."
     EvaluationOverrides:
       type: object
       additionalProperties: false
@@ -6947,16 +6948,16 @@ components:
           description: Share of answerable questions whose first hit is rank 1 of the measured ordering.
         hitAt5:
           type: [number, "null"]
-          description: Share of answerable questions whose first hit is within the first 5 of the measured ordering. Runs measure every question at least 10 deep, so this is honestly hit@5 whatever the run's k.
+          description: Share of answerable questions whose first hit is within the first 5 of the measured ordering. The measured search goes at least 10 deep (with a reranker, its candidate pool, at least 5), so this is hit@5 whatever the run's k.
         mrr:
           type: [number, "null"]
           description: Mean reciprocal rank over the answerable questions, within the measured depth.
         hitWithinThreshold:
           type: [number, "null"]
-          description: Share of answerable questions whose hit lies inside the run's distance threshold. Runs search unfiltered and apply the threshold in the measurement, so this varies with the threshold — it is the threshold-calibration signal.
+          description: Share of answerable questions whose hit lies inside the run's distance threshold. The measured search is unfiltered and the threshold is applied to its passages, so this varies with the threshold (the threshold-calibration signal).
         hitVisible:
           type: [number, "null"]
-          description: "Share of answerable questions a live search with the run's settings would have surfaced the answer to — a hit within the distance threshold among the first retrievalK passages. The deployment measure: hit@1/hit@5 say how well the pipeline ranks, this says whether its user would have seen the answer."
+          description: "Share of answerable questions whose answer the live search (the one /retrieve makes with the run's settings) returned. hit@1/hit@5 say how well the pipeline ranks, this says whether its user would have seen the answer."
         noAnswerCount:
           type: integer
         correctlyRejected:
@@ -6981,16 +6982,16 @@ components:
           type: [string, "null"]
         firstHitRank:
           type: [integer, "null"]
-          description: 1-based rank of the first hit in the measured ordering (at least 10 deep, before the threshold); null when none hit.
+          description: 1-based rank of the first hit in the measured search's ordering (no threshold); null when none hit.
         bestDistance:
           type: [number, "null"]
-          description: The smallest distance the search saw, hit or not; null when it found nothing.
+          description: The smallest distance among the measured search's passages, hit or not; null when it found nothing.
         hitWithinThreshold:
           type: boolean
           description: A hit lay within the run's distance threshold.
         hitVisible:
           type: boolean
-          description: What a live search with the run's settings would have shown — a hit among the first retrievalK passages within the threshold.
+          description: The live search with the run's settings returned a hit.
         correctlyRejected:
           type: [boolean, "null"]
         passages:
