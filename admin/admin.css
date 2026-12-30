@@ -20,6 +20,16 @@
         animation: fadeIn 0.2s ease-out;
     }
 
+
+    /* Interactive feedback eases instead of snapping: a hover that answers in 150 ms is what makes an
+       interface feel responsive rather than static. Elements that carry a transition utility of their own
+       keep it (the utilities layer wins over this one); this is the floor for everything else. Only the
+       colour properties ease — never geometry, so nothing moves. */
+    a, button, [role="button"], summary, label {
+        transition-property: color, background-color, border-color, box-shadow;
+        transition-duration: 150ms;
+    }
+
     /* Custom scrollbar for a cleaner look */
     ::-webkit-scrollbar {
         width: 6px;
@@ -241,7 +251,8 @@
     /* --- Reduced motion for accessibility --- */
     @media (prefers-reduced-motion: reduce) {
         .tab-content,
-        .animate-in {
+        .animate-in,
+        a, button, [role="button"], summary, label {
             animation: none;
             transition-duration: 0.01ms;
         }
