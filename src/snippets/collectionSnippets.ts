@@ -744,7 +744,9 @@ Address:       ${promptValue(mcpUrl(input))}
 Transport:     Streamable HTTP (one JSON-RPC message per request, no session)
 Header:        ${promptValue(`Authorization: Bearer ${key}`)}
 Tools:         ${promptValue(MCP_TOOL_NAMES.list)} (no arguments: the key's collection and whether it can be searched)
-               ${promptValue(MCP_TOOL_NAMES.documents)} (no arguments: the collection's documents — file names, sizes, last-modified dates)
+               ${promptValue(MCP_TOOL_NAMES.documents)} (optionally \`folder\` — only the documents under it, \`from\` — the next page of
+                 a longer list, \`limit\` — the page size: the collection's documents — file names, sizes, last-modified dates,
+                 and whether one was taken out of search)
                ${promptValue(MCP_TOOL_NAMES.search)} (\`question\`, and optionally \`k\` — how many passages, \`files\` — only these documents or
                  folders, \`metadata\` — only the passages carrying the fields it names: the matching passages)
                ${promptValue(MCP_TOOL_NAMES.readAround)} (\`passageId\` from a search result, and optionally \`before\` and \`after\` — how many
