@@ -471,5 +471,8 @@ export const elements = {
     filesUploadProgress: document.getElementById("filesUploadProgress"),
     filesRejected: document.getElementById("filesRejected"),
     filesList: document.getElementById("filesList"),
+    filesToolbar: document.getElementById("filesToolbar"),
+    filesSearch: document.getElementById("filesSearch"),
+    filesRefresh: document.getElementById("filesRefresh"),
     toastContainer: document.getElementById("toastContainer"),
 };
