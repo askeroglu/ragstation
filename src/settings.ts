@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { builtinEmbeddingModelIds, getBuiltinEmbeddingModelSpec } from "./embeddings/models.js";
+import { formatServiceEmbeddingDefault, parseDefaultEmbeddingSetting } from "./embeddings/defaultEmbeddingSetting.js";
 import { builtinRerankModelIds, getBuiltinRerankModelSpec } from "./reranking/models.js";
 import {
   DISTANCE_METRICS,
@@ -158,7 +159,7 @@ export const SETTING_DEFINITIONS: readonly SettingDefinition[] = [
   {
     key: "defaultEmbeddingModel", group: "collections", type: "choice",
     label: "Embedding model",
-    description: "The embedding model a new collection starts with when its form does not choose one. Only models that run inside the server (the built-in one and models added under Retrieval models); embedding services are chosen per collection. Changing the embedding of a collection always means a re-index, the default only applies at creation.",
+    description: "The embedding a new collection starts with when its form does not choose one: a model that runs inside the server (the built-in one and models added under Retrieval models), or an embedding service with a model on it. A creation that names its own embedding never uses the default; one that relies on a default whose model or service is gone is refused, never silently fallen back. Changing the embedding of a collection always means a re-index, the default only applies at creation.",
     dynamicOptions: () => ["", ...builtinEmbeddingModelIds()],
     emptyOptionLabel: "The built-in default",
     schema: z.string().trim().max(300),
@@ -318,17 +319,21 @@ export function validateSettingsChange(current: SettingValues, change: Record<st
   if (issues.length === 0 && (next.chunkOverlap as number) >= (next.chunkSize as number)) {
     issues.push({ key: "chunkOverlap", message: `must be smaller than the chunk size (${next.chunkSize})` });
   }
-  // The model defaults must name a model the server knows. The zod shape check cannot say so, and it must not:
+  // The model defaults must name a target the server knows. The zod shape check cannot say so, and it must not:
   // effectiveSettings runs at startup before the catalog of added models loads, and a strict schema would drop a
   // valid stored value there. Saving is strict instead (the catalog is loaded by then) — but only for the keys
-  // being changed: a model removed later must not block saving every other setting (creation falls back instead,
-  // src/http/collectionValidation.ts).
+  // being changed: a model removed later must not block saving every other setting (a creation relying on the
+  // default is refused instead, src/http/collectionValidation.ts). A service pair's service is checked in the
+  // settings route: the lookup is async and tenant-scoped, neither of which this synchronous check has.
   if (issues.length === 0) {
     const changedKeys = new Set(changes.map((change) => change.key));
     if (changedKeys.has("defaultEmbeddingModel")) {
       const embeddingDefault = next.defaultEmbeddingModel as string;
-      if (embeddingDefault !== "" && !getBuiltinEmbeddingModelSpec(embeddingDefault)) {
-        issues.push({ key: "defaultEmbeddingModel", message: `unknown embedding model "${embeddingDefault}"` });
+      const parsedDefault = parseDefaultEmbeddingSetting(embeddingDefault);
+      if (parsedDefault === null) {
+        issues.push({ key: "defaultEmbeddingModel", message: "must be a model id or service:<service-id>:<model>" });
+      } else if (parsedDefault.kind === "local" && !getBuiltinEmbeddingModelSpec(parsedDefault.model)) {
+        issues.push({ key: "defaultEmbeddingModel", message: `unknown embedding model "${parsedDefault.model}"` });
       }
     }
     if (changedKeys.has("defaultRerankModel")) {
@@ -397,7 +402,15 @@ export async function loadStoredSettings(
 }
 
 /** GET /v1/admin/settings: every setting by group, with its value, default and who changed it last. */
-export function describeSettings(stored: StoredSetting[]) {
+export type SettingsDescriptionExtras = {
+  /**
+   * The service + model pairs of the requester's embedding services: the embedding default may name one, so they
+   * are options of defaultEmbeddingModel with a human label (`<service name> · <model>`) next to the value.
+   */
+  embeddingServicePairs?: Array<{ serviceId: string; serviceName: string; model: string }>;
+};
+
+export function describeSettings(stored: StoredSetting[], extras: SettingsDescriptionExtras = {}) {
   const values = effectiveSettings(stored);
   const storedByKey = new Map(stored.map((entry) => [entry.key, entry]));
   return {
@@ -406,6 +419,29 @@ export function describeSettings(stored: StoredSetting[]) {
       settings: SETTING_DEFINITIONS.filter((definition) => definition.group === group.id).map((definition) => {
         const saved = storedByKey.get(definition.key);
         const value = values[definition.key];
+        let options = definition.options
+          ? [...definition.options]
+          : definition.dynamicOptions
+            ? [...definition.dynamicOptions()]
+            : undefined;
+        let optionLabels: Record<string, string> | undefined;
+        if (definition.key === "defaultEmbeddingModel" && options) {
+          // Service + model pairs are options next to the in-server models; the value encodes the service id
+          // (services can be renamed), the label is what the user knows. The current value is always an option,
+          // even when its target is gone — the dropdown must be able to show what is saved.
+          optionLabels = {};
+          for (const pair of extras.embeddingServicePairs ?? []) {
+            const pairValue = formatServiceEmbeddingDefault(pair.serviceId, pair.model);
+            if (!options.includes(pairValue)) options.push(pairValue);
+            optionLabels[pairValue] = `${pair.serviceName} · ${pair.model}`;
+          }
+          if (typeof value === "string" && value !== "" && !options.includes(value)) {
+            // A target that is gone stays an option so the dropdown can show what is saved (its label stays the
+            // value itself: whether a service is unreachable right now or really gone is not decidable here).
+            options.push(value);
+          }
+          if (Object.keys(optionLabels).length === 0) optionLabels = undefined;
+        }
         return {
           key: definition.key,
           label: definition.label,
@@ -414,8 +450,8 @@ export function describeSettings(stored: StoredSetting[]) {
           ...(definition.unit ? { unit: definition.unit } : {}),
           ...(definition.min !== undefined ? { min: definition.min } : {}),
           ...(definition.max !== undefined ? { max: definition.max } : {}),
-          ...(definition.options ? { options: [...definition.options] } : {}),
-          ...(definition.dynamicOptions ? { options: [...definition.dynamicOptions()] } : {}),
+          ...(options ? { options } : {}),
+          ...(optionLabels ? { optionLabels } : {}),
           ...(definition.emptyOptionLabel ? { emptyOptionLabel: definition.emptyOptionLabel } : {}),
           optional: Boolean(definition.optional),
           value,

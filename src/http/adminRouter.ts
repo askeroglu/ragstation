@@ -28,8 +28,8 @@ import { collectionCreateSchema, collectionUpdateSchema } from "./collectionSche
 import {
   assertChunkSettings,
   buildCreateCollectionInput,
-  effectiveDefaultEmbeddingModel,
-  effectiveDefaultRerankModel,
+  creationEmbeddingDefault,
+  describeCreationModelDefaults,
   buildCreateValidationDraft,
   buildUpdateValidationDraft,
   validateCollectionDraft,
@@ -641,7 +641,7 @@ export function createAdminRouter(deps: AppDependencies, runtimeConfig: Resolved
     next();
   });
 
-  function getConfigDefaults() {
+  async function getConfigDefaults(context: RequestContext) {
     return {
       collectionDefaults: {
         distanceMetric: runtimeConfig.chromaDistanceMetric,
@@ -655,14 +655,11 @@ export function createAdminRouter(deps: AppDependencies, runtimeConfig: Resolved
         ocrLanguages: [...DEFAULT_OCR_LANGUAGES],
         jsonMapping: { ...DEFAULT_JSON_MAPPING, metadataFields: null },
       },
-      // The embedding of a NEW collection that names none: the server-wide default (the setting, New collections),
-      // or the built-in model when none is configured. Others come from /embedding-services.
-      modelDefaults: {
-        embeddingProvider: defaultEmbeddingTarget().provider,
-        embeddingModel: effectiveDefaultEmbeddingModel(runtimeConfig),
-        // The reranker a new collection starts with when its form chooses none ("" = no default: no reranker).
-        rerankModel: effectiveDefaultRerankModel(runtimeConfig) ?? "",
-      },
+      // What a NEW collection that names nothing of its own starts with: the server-wide defaults (the settings,
+      // New collections), or the built-in embedding and no reranker when none are configured. A configured default
+      // whose target is gone comes with a missing note — the creation of a collection relying on it is refused,
+      // so the client can warn before the attempt.
+      modelDefaults: await describeCreationModelDefaults(runtimeConfig, { registry: deps.registry ?? undefined, context }),
     };
   }
 
@@ -676,6 +673,10 @@ export function createAdminRouter(deps: AppDependencies, runtimeConfig: Resolved
     store: isServerSettingsStore(deps.registry) ? deps.registry : null,
     runtimeConfig,
     jobRunner: deps.jobRunner,
+    embeddingServices: deps.registry ? {
+      list: (context) => deps.registry!.listEmbeddingServices(context),
+      get: (context, serviceId) => deps.registry!.getEmbeddingService(context, serviceId),
+    } : undefined,
   });
 
   // ---- Embedding services (/v1/admin/embedding-services, routes shared with chat services) ----
@@ -861,6 +862,35 @@ export function createAdminRouter(deps: AppDependencies, runtimeConfig: Resolved
   }
 
   /**
+   * The embedding of a collection being created: the server-wide default when the request names no embedding of
+   * its own (creationEmbeddingDefault — a default whose target is gone refuses the creation with a 422), else the
+   * request's own with the service resolution of chooseEmbeddingService. Shared by the create and the validate
+   * routes, so the validation predicts exactly what the creation would do.
+   */
+  async function resolveCreationEmbedding(
+    input: CreateCollectionInput,
+    request: { embeddingProvider?: EmbeddingProvider; embeddingModel?: string; embeddingServiceId?: string },
+    context: RequestContext,
+  ): Promise<void> {
+    const defaultEmbedding = await creationEmbeddingDefault(request, runtimeConfig, {
+      registry: deps.registry ?? undefined,
+      context,
+    });
+    if (defaultEmbedding) {
+      input.embeddingProvider = defaultEmbedding.provider;
+      input.embeddingModel = defaultEmbedding.model;
+      input.embeddingServiceId = defaultEmbedding.serviceId;
+      return;
+    }
+    input.embeddingServiceId = (await chooseEmbeddingService(
+      context,
+      input.embeddingProvider ?? defaultEmbeddingTarget().provider,
+      request.embeddingServiceId,
+      "create",
+    )) ?? undefined;
+  }
+
+  /**
    * A collection for the admin API: with the prompt it answers with and where that comes from (its own, the
    * tenant's default or the built-in one), so the panel never works the chain out itself.
    */
@@ -1004,8 +1034,7 @@ export function createAdminRouter(deps: AppDependencies, runtimeConfig: Resolved
       input.sourceFolder = await chosenSourceFolder(res, parsed.data.sourceFolder);
       input.systemPrompt = (await storedCollectionSystemPrompt(context, parsed.data.systemPrompt)) ?? undefined;
       assertChunkSettings(input);
-      const provider = input.embeddingProvider ?? defaultEmbeddingTarget().provider;
-      input.embeddingServiceId = (await chooseEmbeddingService(context, provider, parsed.data.embeddingServiceId, "create")) ?? undefined;
+      await resolveCreationEmbedding(input, parsed.data, context);
 
       await assertEmbeddingAvailable({
         runtimeConfig,
@@ -1013,7 +1042,7 @@ export function createAdminRouter(deps: AppDependencies, runtimeConfig: Resolved
           registry: deps.registry,
           runtimeConfig,
           context,
-          target: { provider, model: input.embeddingModel, serviceId: input.embeddingServiceId },
+          target: { provider: input.embeddingProvider ?? defaultEmbeddingTarget().provider, model: input.embeddingModel, serviceId: input.embeddingServiceId },
         }),
         action: "Collection cannot be created.",
         check: deps.healthChecks?.checkEmbeddingTarget,
@@ -1175,7 +1204,7 @@ export function createAdminRouter(deps: AppDependencies, runtimeConfig: Resolved
 
   router.get("/config/defaults", async (_req, res, next) => {
     try {
-      res.json(getConfigDefaults());
+      res.json(await getConfigDefaults(res.locals.requestContext as RequestContext));
     } catch (error) {
       next(error);
     }
@@ -1311,12 +1340,7 @@ export function createAdminRouter(deps: AppDependencies, runtimeConfig: Resolved
 
       const context = res.locals.requestContext as RequestContext;
       const input = buildCreateCollectionInput(parsed.data, runtimeConfig);
-      input.embeddingServiceId = (await chooseEmbeddingService(
-        context,
-        input.embeddingProvider ?? defaultEmbeddingTarget().provider,
-        parsed.data.embeddingServiceId,
-        "create",
-      )) ?? undefined;
+      await resolveCreationEmbedding(input, parsed.data, context);
       // The prompt is stored the way the create route stores it, so the impact names the change a create would make.
       input.systemPrompt = (await storedCollectionSystemPrompt(context, parsed.data.systemPrompt)) ?? undefined;
       const validation = await validateCollectionDraft(
